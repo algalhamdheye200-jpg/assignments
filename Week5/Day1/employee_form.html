@@ -4,73 +4,73 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Employee Registration</title>
+  <link rel="stylesheet" href="employee_form.css">
 </head>
 <body>
+  <main class="page">
   <h1>Employee Registration</h1>
-  <p>Please complete the form to register a new employee.</p>
+  <p class="intro">Please complete the form to register a new employee.</p>
 
   <form action="#" method="post" enctype="multipart/form-data">
 
     <fieldset>
       <legend>Personal Information</legend>
 
-      <p>
+      <p class="field">
         <label for="firstName">First Name *</label><br>
         <input type="text" id="firstName" name="firstName" required>
       </p>
-      <p>
+      <p class="field">
         <label for="lastName">Last Name *</label><br>
         <input type="text" id="lastName" name="lastName" required>
       </p>
-      <p>
+      <p class="field">
         <label for="dob">Date of Birth *</label><br>
         <input type="date" id="dob" name="dob" required>
       </p>
-      <p>
-        Gender *<br>
-        <label><input type="radio" name="gender" value="male" required> Male</label>
-        <label><input type="radio" name="gender" value="female"> Female</label>
-        <label><input type="radio" name="gender" value="other"> Other</label>
+      <p class="field">
+        <span class="label">Gender *</span>
+        <label class="choice"><input type="radio" name="gender" value="male" required> Male</label>
+        <label class="choice"><input type="radio" name="gender" value="female"> Female</label>
+        <label class="choice"><input type="radio" name="gender" value="other"> Other</label>
       </p>
     </fieldset>
-    <br>
 
     <fieldset>
       <legend>Contact Information</legend>
 
-      <p>
+      <p class="field">
         <label for="email">Email Address *</label><br>
         <input type="email" id="email" name="email" required>
       </p>
-      <p>
+      <p class="field">
         <label for="mobile">Mobile Number *</label><br>
         <input type="tel" id="mobile" name="mobile" placeholder="10-digit number"
                pattern="[0-9]{10}" title="Enter a 10-digit mobile number" required>
       </p>
-      <p>
+      <p class="field">
         <label for="address">Address</label><br>
         <textarea id="address" name="address" rows="3" cols="40"></textarea>
       </p>
-      <p>
+      <p class="field">
         <label for="city">City</label><br>
         <input type="text" id="city" name="city">
       </p>
-      <p>
+      <p class="field">
         <label for="postalCode">Postal Code</label><br>
         <input type="text" id="postalCode" name="postalCode" placeholder="6-digit PIN"
                pattern="[0-9]{6}" title="Enter a 6-digit PIN code">
       </p>
     </fieldset>
-    <br>
 
     <fieldset>
       <legend>Employment Information</legend>
 
-      <p>
+      <p class="field">
         <label for="empId">Employee ID *</label><br>
         <input type="text" id="empId" name="empId" required>
       </p>
-      <p>
+      <p class="field">
         <label for="department">Department *</label><br>
         <select id="department" name="department" required>
           <option value="">-- Select Department --</option>
@@ -82,19 +82,19 @@
           <option value="operations">Operations</option>
         </select>
       </p>
-      <p>
+      <p class="field">
         <label for="designation">Designation *</label><br>
         <input type="text" id="designation" name="designation" required>
       </p>
-      <p>
+      <p class="field">
         <label for="doj">Date of Joining *</label><br>
         <input type="date" id="doj" name="doj" required>
       </p>
-      <p>
+      <p class="field">
         <label for="salary">Annual Salary (&#8377;)</label><br>
         <input type="number" id="salary" name="salary" min="0">
       </p>
-      <p>
+      <p class="field">
         <label for="empType">Employment Type *</label><br>
         <select id="empType" name="empType" required>
           <option value="">-- Select Type --</option>
@@ -105,46 +105,45 @@
         </select>
       </p>
     </fieldset>
-    <br>
 
     <fieldset>
       <legend>Additional Details</legend>
 
-      <p>
+      <p class="field">
         <label for="photo">Upload Employee Photo</label><br>
         <input type="file" id="photo" name="photo" accept="image/*"><br>
-        <small>Choose an image file.</small>
+        <small class="hint">Choose an image file.</small>
       </p>
-      <p>
+      <p class="field">
         <label for="idColour">Preferred ID Card Colour</label><br>
         <input type="color" id="idColour" name="idColour" value="#0000ff">
       </p>
-      <p>
+      <p class="field">
         <label for="experience">Years of Experience: <output id="expOut">2</output></label><br>
         <input type="range" id="experience" name="experience" min="0" max="40" value="2"
                oninput="document.getElementById('expOut').textContent = this.value">
       </p>
-      <p>
-        Skills<br>
-        <label><input type="checkbox" name="skills" value="java"> Java</label>
-        <label><input type="checkbox" name="skills" value="python"> Python</label>
-        <label><input type="checkbox" name="skills" value="react"> React</label>
-        <label><input type="checkbox" name="skills" value="sql"> SQL</label>
-        <label><input type="checkbox" name="skills" value="cloud"> Cloud</label>
+      <p class="field">
+        <span class="label">Skills</span>
+        <label class="choice"><input type="checkbox" name="skills" value="java"> Java</label>
+        <label class="choice"><input type="checkbox" name="skills" value="python"> Python</label>
+        <label class="choice"><input type="checkbox" name="skills" value="react"> React</label>
+        <label class="choice"><input type="checkbox" name="skills" value="sql"> SQL</label>
+        <label class="choice"><input type="checkbox" name="skills" value="cloud"> Cloud</label>
       </p>
     </fieldset>
-    <br>
 
-    <p>
+    <p class="confirm">
       <label><input type="checkbox" name="confirm" required>
         I confirm that the information provided is correct. *</label>
     </p>
 
-    <p>
-      <button type="reset"
+    <p class="actions">
+      <button type="reset" class="secondary"
               onclick="setTimeout(function(){document.getElementById('expOut').textContent = document.getElementById('experience').value;}, 0)">Clear Form</button>
-      <button type="submit">Register Employee</button>
+      <button type="submit" class="primary">Register Employee</button>
     </p>
   </form>
+  </main>
 </body>
 </html>
