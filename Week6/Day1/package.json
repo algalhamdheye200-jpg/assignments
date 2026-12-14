@@ -1,0 +1,13 @@
+{
+  "name": "week6-typescript-labs",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "classes": "tsx classes-lab.ts",
+    "enums": "tsx enums-lab.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
