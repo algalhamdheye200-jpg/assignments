@@ -1,0 +1,12 @@
+{
+  "name": "week6-day2-typescript-labs",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "lab": "tsx"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
