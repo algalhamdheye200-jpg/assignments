@@ -71,7 +71,10 @@ public class BankingSystemTest {
         test("duplicate email with different case/spaces is rejected", BankingSystemTest::duplicateEmailDifferentCase);
         test("empty / blank / null name is rejected", BankingSystemTest::blankName);
         test("name of 100 chars accepted, 101 rejected (checked after trimming)", BankingSystemTest::nameLength);
-        test("malformed emails are rejected", BankingSystemTest::badEmails);
+        test("names like 123, 1abc, @#$ are rejected; O'Brien, Jean-Luc, José are accepted", BankingSystemTest::nameRules);
+        test("malformed emails are rejected (123, @, .com, a..b@x.com, a@x..com, ...)", BankingSystemTest::badEmails);
+        test("valid email shapes are accepted", BankingSystemTest::goodEmails);
+        test("field validators used by the console return the right messages", BankingSystemTest::fieldValidators);
         test("email longer than 100 chars is rejected", BankingSystemTest::longEmail);
         test("bad phone numbers are rejected", BankingSystemTest::badPhones);
         test("valid phone formats are accepted (7..14 digits, optional +)", BankingSystemTest::goodPhones);
@@ -140,7 +143,9 @@ public class BankingSystemTest {
         section("Console application (Main) end to end");
         test("full happy-path session through the menu", BankingSystemTest::consoleHappyPath);
         test("bad menu input (letters, blank, 0, 10, -1, huge) never crashes the app", BankingSystemTest::consoleBadMenuInput);
-        test("bad numbers/amounts re-prompt; business errors print and return to menu", BankingSystemTest::consoleBadValues);
+        test("Create Customer re-prompts each bad field (name 123, email 123, duplicate email, phone 12)", BankingSystemTest::consoleCustomerReprompt);
+        test("Create Account re-prompts bad/missing customer ID and bad account type; 0 cancels", BankingSystemTest::consoleAccountReprompt);
+        test("money prompts re-prompt bad account numbers and amounts; business errors return to menu", BankingSystemTest::consoleMoneyReprompt);
         test("unknown history filter re-prompts", BankingSystemTest::consoleHistoryFilter);
         test("input ending mid-prompt (EOF) exits cleanly", BankingSystemTest::consoleEof);
         test("database down at start: clear message, no stack trace", BankingSystemTest::consoleDatabaseDown);
@@ -312,9 +317,44 @@ public class BankingSystemTest {
         expect(IllegalArgumentException.class, () -> bank.createCustomer(repeat('c', 101), email(), "1234567"));
     }
 
+    private static void nameRules() throws Exception {
+        String[] bad = {"123", "1", "1abc", "John3", "@#$", "-Ann", "'Ann", ".", "Robert'); DROP TABLE customers;--", "Ann_Lee"};
+        for (String n : bad) {
+            expect(IllegalArgumentException.class, () -> bank.createCustomer(n, email(), "1234567"));
+        }
+        String[] good = {"O'Brien", "Jean-Luc Picard", "Dr. Rao", "José Núñez", "A"};
+        for (String n : good) {
+            int id = bank.createCustomer(n, email(), "1234567");
+            eq(n, bank.searchCustomer(id).getCustomerName());
+        }
+    }
+
+    private static void goodEmails() throws Exception {
+        String[] good = {"a@b.co", "first.last@example.com", "user+tag@mail.example.org", "x_y-z@sub-domain.example.in",
+                "UPPER@EXAMPLE.COM", "a1@b2.io"};
+        for (String e : good) {
+            bank.createCustomer("Name", "n" + (++emailCounter) + e, "1234567");
+        }
+    }
+
+    private static void fieldValidators() throws Exception {
+        check(BankingOperations.nameError("123") != null, "name 123");
+        check(BankingOperations.nameError("  Aisha Khan ") == null, "good name");
+        check(BankingOperations.emailError("123").contains("not valid"), "email 123");
+        check(BankingOperations.emailError("").contains("required"), "blank email");
+        check(BankingOperations.emailError(" a@b.co ") == null, "good email");
+        check(BankingOperations.phoneError("12") != null, "phone 12");
+        check(BankingOperations.phoneError("+919876543210") == null, "good phone");
+        eq("Savings", BankingOperations.normalizeAccountType(" sAvInGs "));
+        eq("Current", BankingOperations.normalizeAccountType("CURRENT"));
+        eq(null, BankingOperations.normalizeAccountType("sav"));
+        eq(null, BankingOperations.normalizeAccountType(null));
+    }
+
     private static void badEmails() throws Exception {
-        String[] bad = {"", "plainaddress", "a@b", "@example.com", "user@", "user@@example.com",
-                "user name@example.com", "user@example", "user@example.c", null};
+        String[] bad = {"", "   ", "123", "1", "@", ".com", "abc@123", "plainaddress", "a@b", "@example.com", "user@",
+                "user@@example.com", "user name@example.com", "user@example", "user@example.c", "a..b@x.com",
+                ".a@x.com", "a.@x.com", "a@x..com", "a@.com", "a@-x.com", "a@x-.com", "a@x.c0m", "a@x.com.", null};
         for (String e : bad) {
             expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", e, "1234567"));
         }
@@ -340,9 +380,10 @@ public class BankingSystemTest {
     }
 
     private static void sqlInjectionIsData() throws Exception {
-        String evil = "Robert'); DROP TABLE customers;--";
-        int id = bank.createCustomer(evil, email(), "1234567");
-        eq(evil, bank.searchCustomer(id).getCustomerName());
+        // An apostrophe is what breaks string-built SQL; with PreparedStatement it is just a character.
+        String apostrophe = "O'Brien' OR 'x";
+        int id = bank.createCustomer(apostrophe, email(), "1234567");
+        eq(apostrophe, bank.searchCustomer(id).getCustomerName());
         check(count("SELECT COUNT(*) FROM customers") > 0, "customers table must still exist");
         expect(InvalidAccountException.class, () -> bank.searchCustomer("x' OR '1'='1@a.com"));
     }
@@ -968,37 +1009,74 @@ public class BankingSystemTest {
         contains(out, "Thank you for using");
     }
 
-    private static void consoleBadValues() throws Exception {
+    private static int occurrences(String out, String text) {
+        return out.split(java.util.regex.Pattern.quote(text), -1).length - 1;
+    }
+
+    private static void consoleCustomerReprompt() throws Exception {
+        String taken = email();
+        bank.createCustomer("Existing", taken, "1234567");
+        String fresh = email();
+        String out = runApp(lines("1",
+                "", "123", "Aisha Khan",                                 // name: blank, digits, then good
+                "123", "abc", "a@b", "a..b@x.com", taken.toUpperCase(),  // email: 4 invalid, 1 duplicate
+                fresh,
+                "12", "abc1234567", "98765-43210", "9876543210",         // phone: 3 invalid, then good
+                "9"));
+        contains(out, "Name is required.");
+        contains(out, "Name must start with a letter");
+        eq(4, occurrences(out, "Email address is not valid. Example: name@example.com"));
+        contains(out, "A customer with this email already exists. Use a different email.");
+        eq(3, occurrences(out, "Phone must be 7 to 14 digits"));
+        contains(out, "Customer created successfully. Customer ID: ");
+        Customer c = bank.searchCustomer(fresh);
+        eq("Aisha Khan", c.getCustomerName());
+        eq("9876543210", c.getPhone());
+        eq(1, count("SELECT COUNT(*) FROM customers WHERE email = '" + taken + "'"));
+    }
+
+    private static void consoleAccountReprompt() throws Exception {
+        int cust = newCustomer();
+        String out = runApp(lines("2",
+                "abc", "999999", String.valueOf(cust),                  // id: not a number, missing, then good
+                "Fixed", "", "sav", "SAVINGS",                           // type: 3 bad, then good
+                "2", "0",                                                // cancel
+                "9"));
+        contains(out, "Invalid number. Please enter a whole number.");
+        contains(out, "Customer ID 999999 does not exist. Try again.");
+        eq(3, occurrences(out, "Please type Savings or Current."));
+        contains(out, "Account created successfully. Account number: ");
+        contains(out, "Cancelled. Back to the menu.");
+        eq(1, bank.getAccountsOfCustomer(cust).size());
+        eq("Savings", bank.getAccountsOfCustomer(cust).get(0).getAccountType());
+    }
+
+    private static void consoleMoneyReprompt() throws Exception {
         long acc = fundedAccount("Savings", "100");
+        long other = newAccount("Current");
         String out = runApp(lines(
-                "4", "not-a-number", "12a", String.valueOf(acc), "abc", "12.345", "-5",   // deposit -5
-                "4", String.valueOf(acc), "0",                                            // deposit 0
-                "5", String.valueOf(acc), "1000",                                         // insufficient
-                "6", "1",                                                                 // missing account
-                "7", String.valueOf(acc), String.valueOf(acc), "5",                       // same account
-                "2", "999999", "Savings",                                                 // missing customer
-                "2", "1", "Fixed",                                                        // bad type
-                "1", "X", "not-an-email", "123",                                          // bad email
-                "1", "", "Y", "y@test.com", "12",                                         // blank name re-prompt, bad phone
-                "3", "hello",                                                             // not id or email
-                "3", "12345678901",                                                       // id too long
+                "4", "not-a-number", "1", String.valueOf(acc),           // account: text, missing, then good
+                "abc", "12.345", "-5", "0", "99999999999", "50",         // amount: 5 bad, then 50
+                "5", String.valueOf(acc), "1000",                         // insufficient -> back to menu
+                "7", String.valueOf(acc), String.valueOf(acc), "0",       // same account re-prompts, 0 cancels
+                "7", String.valueOf(acc), String.valueOf(other), "25",    // good transfer
+                "6", "1",                                                 // missing account on balance enquiry
                 "9"));
         contains(out, "Invalid number. Please enter digits only.");
+        contains(out, "Account 1 does not exist. Try again.");
         contains(out, "Invalid amount. Example: 2500.50");
         contains(out, "Amount can have at most 2 decimal places.");
-        contains(out, "Error: Amount must be greater than zero.");
+        eq(2, occurrences(out, "Amount must be greater than zero."));
+        contains(out, "Amount is too large");
+        contains(out, "Deposit successful. New balance: 150.00");
         contains(out, "Error: Insufficient balance in account " + acc);
+        contains(out, "Sender and receiver accounts must be different. Try again.");
+        contains(out, "Cancelled. Back to the menu.");
+        contains(out, "Transfer successful. Sender balance: 125.00");
         contains(out, "Error: Account 1 does not exist.");
-        contains(out, "Error: Sender and receiver accounts must be different.");
-        contains(out, "Error: Customer ID 999999 does not exist.");
-        contains(out, "Error: Account type must be Savings or Current.");
-        contains(out, "Error: Email address is not valid.");
-        contains(out, "Input cannot be empty. Try again.");
-        contains(out, "Error: Phone must be 7 to 14 digits");
-        contains(out, "Error: Enter a numeric customer ID or an email address.");
-        contains(out, "Error: Customer ID 12345678901 does not exist.");
         contains(out, "Thank you for using");
-        eq(money("100"), bank.checkBalance(acc));
+        eq(money("125"), bank.checkBalance(acc));
+        eq(money("25"), bank.checkBalance(other));
     }
 
     private static void consoleHistoryFilter() throws Exception {

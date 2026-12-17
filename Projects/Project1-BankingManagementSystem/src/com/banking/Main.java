@@ -78,6 +78,8 @@ public class Main {
                 default:
                     System.out.println("Invalid choice. Please enter a number from 1 to 9.");
             }
+        } catch (Cancelled e) {
+            System.out.println("Cancelled. Back to the menu.");
         } catch (InvalidAccountException | InsufficientBalanceException | IllegalArgumentException e) {
             System.out.println("Error: " + e.getMessage());
         } catch (SQLException e) {
@@ -91,19 +93,75 @@ public class Main {
         return true;
     }
 
+    /** Thrown when the user types 0 at a "0 to cancel" prompt. */
+    private static final class Cancelled extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    // Each field is checked the moment it is typed; a bad value re-prompts only that field.
+
     private static void createCustomer() throws SQLException {
-        String name = InputUtility.readNonEmpty("Customer name: ");
-        String email = InputUtility.readNonEmpty("Email: ");
-        String phone = InputUtility.readNonEmpty("Phone number: ");
+        String name = InputUtility.readValid("Customer name: ", BankingOperations::nameError);
+        String email;
+        while (true) {
+            email = InputUtility.readValid("Email: ", BankingOperations::emailError);
+            if (!emailTaken(email)) {
+                break;
+            }
+            System.out.println("A customer with this email already exists. Use a different email.");
+        }
+        String phone = InputUtility.readValid("Phone number: ", BankingOperations::phoneError);
         int id = bank.createCustomer(name, email, phone);
         System.out.println("Customer created successfully. Customer ID: " + id);
     }
 
+    private static boolean emailTaken(String email) throws SQLException {
+        try {
+            bank.searchCustomer(email);
+            return true;
+        } catch (InvalidAccountException notFound) {
+            return false;
+        }
+    }
+
     private static void createAccount() throws SQLException, InvalidAccountException {
-        int customerId = InputUtility.readInt("Customer ID: ");
-        String type = InputUtility.readNonEmpty("Account type (Savings/Current): ");
+        int customerId = readExistingCustomer("Customer ID (0 to cancel): ");
+        String type = InputUtility.readValid("Account type (Savings/Current): ",
+                t -> BankingOperations.normalizeAccountType(t) == null ? "Please type Savings or Current." : null);
         long accountNumber = bank.createAccount(customerId, type);
         System.out.println("Account created successfully. Account number: " + accountNumber);
+    }
+
+    /** Asks until an existing customer ID is typed; 0 cancels. */
+    private static int readExistingCustomer(String prompt) throws SQLException {
+        while (true) {
+            int id = InputUtility.readInt(prompt);
+            if (id == 0) {
+                throw new Cancelled();
+            }
+            try {
+                bank.searchCustomer(id);
+                return id;
+            } catch (InvalidAccountException e) {
+                System.out.println(e.getMessage() + " Try again.");
+            }
+        }
+    }
+
+    /** Asks until an existing account number is typed; 0 cancels. */
+    private static long readExistingAccount(String prompt) throws SQLException {
+        while (true) {
+            long number = InputUtility.readLong(prompt);
+            if (number == 0) {
+                throw new Cancelled();
+            }
+            try {
+                bank.searchAccount(number);
+                return number;
+            } catch (InvalidAccountException e) {
+                System.out.println(e.getMessage() + " Try again.");
+            }
+        }
     }
 
     private static void viewCustomer() throws SQLException, InvalidAccountException {
@@ -134,14 +192,14 @@ public class Main {
     }
 
     private static void deposit() throws SQLException, InvalidAccountException {
-        long account = InputUtility.readLong("Account number: ");
+        long account = readExistingAccount("Account number (0 to cancel): ");
         BigDecimal amount = InputUtility.readAmount("Deposit amount: ");
         bank.deposit(account, amount);
         System.out.println("Deposit successful. New balance: " + bank.checkBalance(account));
     }
 
     private static void withdraw() throws SQLException, InvalidAccountException, InsufficientBalanceException {
-        long account = InputUtility.readLong("Account number: ");
+        long account = readExistingAccount("Account number (0 to cancel): ");
         BigDecimal amount = InputUtility.readAmount("Withdrawal amount: ");
         bank.withdraw(account, amount);
         System.out.println("Withdrawal successful. New balance: " + bank.checkBalance(account));
@@ -155,8 +213,15 @@ public class Main {
     }
 
     private static void transfer() throws SQLException, InvalidAccountException, InsufficientBalanceException {
-        long from = InputUtility.readLong("Sender account number: ");
-        long to = InputUtility.readLong("Receiver account number: ");
+        long from = readExistingAccount("Sender account number (0 to cancel): ");
+        long to;
+        while (true) {
+            to = readExistingAccount("Receiver account number (0 to cancel): ");
+            if (to != from) {
+                break;
+            }
+            System.out.println("Sender and receiver accounts must be different. Try again.");
+        }
         BigDecimal amount = InputUtility.readAmount("Transfer amount: ");
         bank.transfer(from, to, amount);
         System.out.println("Transfer successful. Sender balance: " + bank.checkBalance(from));

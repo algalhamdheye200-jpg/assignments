@@ -35,7 +35,7 @@ Project1-BankingManagementSystem/
 │   ├── database/DBConnection.java    MySQL connections from db.properties
 │   ├── exception/                    InvalidAccountException, InsufficientBalanceException
 │   └── utility/                      InputUtility (safe console input), AccountNumberGenerator
-├── test/com/banking/BankingSystemTest.java   64 edge-case tests
+├── test/com/banking/BankingSystemTest.java   69 edge-case tests
 ├── resources/db.properties
 ├── sql/schema.sql
 ├── run.ps1 / run-tests.ps1 / run-tests.sh
@@ -76,7 +76,7 @@ database, `banking_test_db`, from `sql/schema.sql`, so data in `banking_db` is n
 
 | Area | Tests | What is covered |
 |---|---|---|
-| Customers | 14 | duplicate email (also with different case and spaces), blank/null/101-char names, 10 malformed emails, bad and good phone formats, SQL-injection text stored as data, search by ID and by email |
+| Customers | 17 | duplicate email (also with different case and spaces), names like `123`, `1abc`, `@#$` rejected while `O'Brien`, `Jean-Luc`, `José` are accepted, 25 malformed emails (`123`, `@`, `.com`, `a..b@x.com`, `a@x..com`, ...), bad and good phone formats, SQL-injection text stored as data, search by ID and by email |
 | Accounts | 7 | Savings/Current start at 0.00, type case-insensitive, unknown/blank/null type, missing customer (also 0 and negative IDs), 100 numbers all unique |
 | Deposit | 8 | zero, negative, null, more than 2 decimals, `100.500` accepted, missing account, amount over DECIMAL(12,2), balance overflow, custom and too-long reference, no row left by a failed deposit |
 | Withdrawal | 7 | exact balance, more than balance, empty account, zero/negative, missing account, Savings 50,000 limit vs Current |
@@ -84,10 +84,45 @@ database, `banking_test_db`, from `sql/schema.sql`, so data in `banking_db` is n
 | History | 5 | missing account, empty history, newest first, DEBIT/CREDIT on each side, lambda filter and stream totals |
 | Concurrency | 3 | 10 parallel withdrawals never overdraw, 40 opposite transfers don't deadlock, 50 parallel deposits lose nothing |
 | Models | 2 | `Account.of` factory and limits, Transaction helpers |
-| Console (Main) | 7 | full menu session, bad menu input (letters, blank, 0, 10, -1, huge), bad numbers and amounts re-prompt, unknown history filter, input ending mid-prompt, database down, missing `db.properties` |
+| Console (Main) | 9 | full menu session, bad menu input (letters, blank, 0, 10, -1, huge), Create Customer re-prompting each bad field, Create Account re-prompting bad IDs and types, `0` to cancel, bad account numbers and amounts re-prompting, unknown history filter, input ending mid-prompt, database down, missing `db.properties` |
 
 The rollback test adds a MySQL trigger that fails the receiver's credit row, which is the last of the four
 writes in a transfer. It then checks that both balances and the sender's debit row were undone.
+
+## Console input: every field is checked as it is typed
+
+A bad value re-prompts only that field, with a message saying what is wrong. Nothing is lost and you are
+not sent back to the menu.
+
+```
+Customer name: 123
+Name must start with a letter and use only letters, spaces, . ' or -
+Customer name: Aisha Khan
+Email: 123
+Email address is not valid. Example: name@example.com
+Email: aisha@example.com
+A customer with this email already exists. Use a different email.
+Email: aisha.khan@example.com
+Phone number: 12
+Phone must be 7 to 14 digits (optional leading +), no spaces or dashes.
+Phone number: 9876543210
+Customer created successfully. Customer ID: 7
+```
+
+| Prompt | Rejected and re-prompted |
+|---|---|
+| Menu choice | letters, blank, `4.5`, numbers too big for an int; `0`, `10`, `-1` say "Invalid choice" |
+| Customer name | blank, longer than 100, not starting with a letter (`123`, `1abc`, `-Ann`), symbols (`@#$`, `_`) |
+| Email | blank, `123`, `@`, `.com`, `a@b`, double dots, leading/trailing dot, bad domain, already registered |
+| Phone | fewer than 7 or more than 14 digits, letters, spaces or dashes |
+| Customer ID | not a number, customer doesn't exist (`0` cancels) |
+| Account type | anything except Savings / Current, any capitalisation |
+| Account number | not a number, account doesn't exist, transfer receiver same as sender (`0` cancels) |
+| Amount | not a number, zero, negative, more than 2 decimals, above 9,999,999,999.99 |
+| History filter | anything except ALL / DEPOSIT / WITHDRAWAL / TRANSFER |
+
+The same rules are checked again inside `BankingOperations`, so code that skips the console still can't
+store bad data.
 
 ## Business rules and how they are enforced
 

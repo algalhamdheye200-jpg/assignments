@@ -30,8 +30,12 @@ import com.banking.utility.AccountNumberGenerator;
  */
 public class BankingOperations implements BankOperations {
 
-    private static final Pattern EMAIL = Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+    /** local part: dot-separated words; domain: labels that don't start or end with '-', then a 2+ letter ending. */
+    private static final Pattern EMAIL = Pattern.compile(
+            "^[A-Za-z0-9_%+-]+(\\.[A-Za-z0-9_%+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$");
     private static final Pattern PHONE = Pattern.compile("^\\+?[0-9]{7,14}$");
+    /** Starts with a letter; then letters, spaces, apostrophes, dots or hyphens (O'Brien, Jean-Luc, Dr. Rao). */
+    private static final Pattern NAME = Pattern.compile("^\\p{L}[\\p{L} .'-]*$");
     private static final int MAX_ACCOUNT_NUMBER_ATTEMPTS = 5;
     /** Largest value a DECIMAL(12,2) column can hold. */
     public static final BigDecimal MAX_BALANCE = new BigDecimal("9999999999.99");
@@ -42,20 +46,68 @@ public class BankingOperations implements BankOperations {
 
     // ------------------------------------------------------------------ customers
 
+    // Field validators. Each returns an error message, or null when the value is fine.
+    // Main uses them to re-prompt one field at a time; createCustomer/createAccount use them again as a safety net.
+
+    public static String nameError(String name) {
+        String n = name == null ? "" : name.trim();
+        if (n.isEmpty()) {
+            return "Name is required.";
+        }
+        if (n.length() > 100) {
+            return "Name can be at most 100 characters.";
+        }
+        if (!NAME.matcher(n).matches()) {
+            return "Name must start with a letter and use only letters, spaces, . ' or -";
+        }
+        return null;
+    }
+
+    public static String emailError(String email) {
+        String e = email == null ? "" : email.trim();
+        if (e.isEmpty()) {
+            return "Email is required.";
+        }
+        if (e.length() > 100 || !EMAIL.matcher(e).matches()) {
+            return "Email address is not valid. Example: name@example.com";
+        }
+        return null;
+    }
+
+    public static String phoneError(String phone) {
+        String p = phone == null ? "" : phone.trim();
+        if (!PHONE.matcher(p).matches()) {
+            return "Phone must be 7 to 14 digits (optional leading +), no spaces or dashes.";
+        }
+        return null;
+    }
+
+    /** Returns "Savings" or "Current" for any capitalisation, or null for anything else. */
+    public static String normalizeAccountType(String type) {
+        String t = type == null ? "" : type.trim();
+        if ("savings".equalsIgnoreCase(t)) {
+            return "Savings";
+        }
+        if ("current".equalsIgnoreCase(t)) {
+            return "Current";
+        }
+        return null;
+    }
+
+    private static void require(String error) {
+        if (error != null) {
+            throw new IllegalArgumentException(error);
+        }
+    }
+
     @Override
     public int createCustomer(String name, String email, String phone) throws SQLException {
-        name = name == null ? "" : name.trim();
-        email = email == null ? "" : email.trim().toLowerCase();
-        phone = phone == null ? "" : phone.trim();
-        if (name.isEmpty() || name.length() > 100) {
-            throw new IllegalArgumentException("Name is required (max 100 characters).");
-        }
-        if (email.length() > 100 || !EMAIL.matcher(email).matches()) {
-            throw new IllegalArgumentException("Email address is not valid.");
-        }
-        if (!PHONE.matcher(phone).matches()) {
-            throw new IllegalArgumentException("Phone must be 7 to 14 digits (optional leading +).");
-        }
+        require(nameError(name));
+        require(emailError(email));
+        require(phoneError(phone));
+        name = name.trim();
+        email = email.trim().toLowerCase();
+        phone = phone.trim();
 
         String sql = "INSERT INTO customers (customer_name, email, phone) VALUES (?, ?, ?)";
         try (Connection con = DBConnection.getConnection();
@@ -114,13 +166,8 @@ public class BankingOperations implements BankOperations {
 
     @Override
     public long createAccount(int customerId, String accountType) throws SQLException, InvalidAccountException {
-        String type;
-        String requested = accountType == null ? "" : accountType.trim();
-        if ("savings".equalsIgnoreCase(requested)) {
-            type = "Savings";
-        } else if ("current".equalsIgnoreCase(requested)) {
-            type = "Current";
-        } else {
+        String type = normalizeAccountType(accountType);
+        if (type == null) {
             throw new IllegalArgumentException("Account type must be Savings or Current.");
         }
 
