@@ -1,0 +1,1055 @@
+package com.banking;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
+import com.banking.exception.InsufficientBalanceException;
+import com.banking.exception.InvalidAccountException;
+import com.banking.model.Account;
+import com.banking.model.CurrentAccount;
+import com.banking.model.Customer;
+import com.banking.model.SavingsAccount;
+import com.banking.model.Transaction;
+import com.banking.operations.BankingOperations;
+
+/**
+ * Edge-case test suite. Plain Java (no JUnit) so it runs with only javac and the MySQL driver.
+ *
+ * It creates and uses a separate database, banking_test_db, so real data in banking_db is never touched.
+ * Server settings come from -Dtest.server.url / -Dtest.user / -Dtest.password
+ * (default jdbc:mysql://localhost:3306, root / root).
+ *
+ * Run: see run-tests.ps1 / run-tests.sh in the project root.
+ */
+public class BankingSystemTest {
+
+    private static final String TEST_DB = "banking_test_db";
+    private static final String SERVER = System.getProperty("test.server.url", "jdbc:mysql://localhost:3306");
+    private static final String USER = System.getProperty("test.user", "root");
+    private static final String PASSWORD = System.getProperty("test.password", "root");
+    private static final String OPTIONS = "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
+    private static final String TEST_URL = SERVER + "/" + TEST_DB + OPTIONS;
+
+    private static BankOperations bank;
+    private static int passed;
+    private static final List<String> failures = new ArrayList<>();
+    private static int emailCounter;
+
+    // ================================================================== runner
+
+    public static void main(String[] args) throws Exception {
+        setUpDatabase();
+        System.setProperty("db.url", TEST_URL);
+        System.setProperty("db.user", USER);
+        System.setProperty("db.password", PASSWORD);
+        bank = new BankingOperations();
+
+        section("Customer management");
+        test("create customer returns a generated ID and stores trimmed, lower-case email", BankingSystemTest::createCustomerHappyPath);
+        test("customer IDs are unique and increasing", BankingSystemTest::customerIdsUnique);
+        test("duplicate email is rejected", BankingSystemTest::duplicateEmail);
+        test("duplicate email with different case/spaces is rejected", BankingSystemTest::duplicateEmailDifferentCase);
+        test("empty / blank / null name is rejected", BankingSystemTest::blankName);
+        test("name of 100 chars accepted, 101 rejected (checked after trimming)", BankingSystemTest::nameLength);
+        test("malformed emails are rejected", BankingSystemTest::badEmails);
+        test("email longer than 100 chars is rejected", BankingSystemTest::longEmail);
+        test("bad phone numbers are rejected", BankingSystemTest::badPhones);
+        test("valid phone formats are accepted (7..14 digits, optional +)", BankingSystemTest::goodPhones);
+        test("SQL-injection text is stored as plain data", BankingSystemTest::sqlInjectionIsData);
+        test("search customer by ID and by email (overloads)", BankingSystemTest::searchCustomerOverloads);
+        test("search for a missing customer ID / email throws InvalidAccountException", BankingSystemTest::searchMissingCustomer);
+        test("search by blank email is rejected", BankingSystemTest::searchBlankEmail);
+
+        section("Account management");
+        test("Savings and Current accounts start at 0.00, dated today, 10-digit number", BankingSystemTest::createAccounts);
+        test("account type is case-insensitive and trimmed", BankingSystemTest::accountTypeCaseInsensitive);
+        test("unknown / blank / null account type is rejected", BankingSystemTest::badAccountType);
+        test("account for a non-existent customer (incl. 0 and negative IDs) is rejected", BankingSystemTest::accountForMissingCustomer);
+        test("100 generated account numbers are all unique", BankingSystemTest::accountNumbersUnique);
+        test("customer with several accounts lists all of them; customer with none lists empty", BankingSystemTest::accountsOfCustomer);
+        test("search for a missing account throws InvalidAccountException", BankingSystemTest::searchMissingAccount);
+
+        section("Deposit");
+        test("deposit adds to balance and records a DEPOSIT row", BankingSystemTest::depositHappyPath);
+        test("zero, negative and null deposits are rejected", BankingSystemTest::depositNonPositive);
+        test("more than 2 decimal places rejected; 0.01 and trailing zeros (100.500) accepted", BankingSystemTest::depositDecimals);
+        test("deposit to a missing account is rejected", BankingSystemTest::depositMissingAccount);
+        test("deposit above the DECIMAL(12,2) maximum is rejected", BankingSystemTest::depositTooLarge);
+        test("deposit that would push balance past the maximum is rejected, balance unchanged", BankingSystemTest::depositOverflowsBalance);
+        test("overloaded deposit stores the given reference; too-long reference rejected", BankingSystemTest::depositWithReference);
+        test("failed deposit leaves no transaction row", BankingSystemTest::failedDepositNoRow);
+
+        section("Withdrawal");
+        test("withdrawal subtracts and records a WITHDRAWAL row", BankingSystemTest::withdrawHappyPath);
+        test("withdrawing the exact balance leaves 0.00", BankingSystemTest::withdrawExactBalance);
+        test("withdrawing more than the balance throws InsufficientBalanceException, nothing changes", BankingSystemTest::withdrawInsufficient);
+        test("withdrawal from an empty account fails", BankingSystemTest::withdrawFromEmpty);
+        test("zero / negative withdrawal is rejected", BankingSystemTest::withdrawNonPositive);
+        test("withdrawal from a missing account is rejected", BankingSystemTest::withdrawMissingAccount);
+        test("Savings limit 50,000 per withdrawal; Current allows more (polymorphism)", BankingSystemTest::withdrawalLimits);
+
+        section("Fund transfer");
+        test("transfer moves money and writes debit + credit rows with the same reference", BankingSystemTest::transferHappyPath);
+        test("transfer works when sender number is higher than receiver (lock order)", BankingSystemTest::transferReverseLockOrder);
+        test("transfer to the same account is rejected", BankingSystemTest::transferSameAccount);
+        test("transfer from a missing sender is rejected", BankingSystemTest::transferMissingSender);
+        test("transfer to a missing receiver is rejected and sender is untouched", BankingSystemTest::transferMissingReceiver);
+        test("transfer above the sender's balance is rejected and nothing changes", BankingSystemTest::transferInsufficient);
+        test("transfer of the full balance works", BankingSystemTest::transferFullBalance);
+        test("zero / negative / 3-decimal transfer is rejected", BankingSystemTest::transferBadAmounts);
+        test("transfer that would overflow the receiver is rejected atomically", BankingSystemTest::transferReceiverOverflow);
+        test("ATOMICITY: failure on the last insert rolls back both balances and the debit row", BankingSystemTest::transferRollbackOnFailure);
+        test("money is conserved across many transfers between accounts", BankingSystemTest::transferConservesMoney);
+
+        section("Transaction history");
+        test("history of a missing account is rejected", BankingSystemTest::historyMissingAccount);
+        test("history of a new account is empty", BankingSystemTest::historyEmpty);
+        test("history is newest first and has date, type, amount, reference", BankingSystemTest::historyOrderAndFields);
+        test("history shows TRANSFER (DEBIT) / TRANSFER (CREDIT) on each side", BankingSystemTest::historyTransferSides);
+        test("lambda filter + stream totals give the right summary", BankingSystemTest::historyStreamsSummary);
+
+        section("Concurrency (row locks)");
+        test("10 parallel withdrawals of 100 from 500: exactly 5 succeed, balance 0.00", BankingSystemTest::concurrentWithdrawals);
+        test("40 parallel opposite transfers A<->B: no deadlock, no lost money", BankingSystemTest::concurrentOppositeTransfers);
+        test("50 parallel deposits of 10: no lost updates", BankingSystemTest::concurrentDeposits);
+
+        section("Model classes");
+        test("Account.of builds the right subclass with the right limit", BankingSystemTest::accountFactory);
+        test("Transaction display type / debit flag / absolute amount", BankingSystemTest::transactionHelpers);
+
+        section("Console application (Main) end to end");
+        test("full happy-path session through the menu", BankingSystemTest::consoleHappyPath);
+        test("bad menu input (letters, blank, 0, 10, -1, huge) never crashes the app", BankingSystemTest::consoleBadMenuInput);
+        test("bad numbers/amounts re-prompt; business errors print and return to menu", BankingSystemTest::consoleBadValues);
+        test("unknown history filter re-prompts", BankingSystemTest::consoleHistoryFilter);
+        test("input ending mid-prompt (EOF) exits cleanly", BankingSystemTest::consoleEof);
+        test("database down at start: clear message, no stack trace", BankingSystemTest::consoleDatabaseDown);
+        test("missing db.properties: clear message, no crash", BankingSystemTest::consoleMissingConfig);
+
+        System.out.println();
+        System.out.println("==============================================");
+        System.out.println("Passed: " + passed + "   Failed: " + failures.size());
+        for (String f : failures) {
+            System.out.println("  FAIL  " + f);
+        }
+        System.out.println("==============================================");
+        System.exit(failures.isEmpty() ? 0 : 1);
+    }
+
+    private interface TestBody {
+        void run() throws Exception;
+    }
+
+    private static void section(String name) {
+        System.out.println();
+        System.out.println("--- " + name + " ---");
+    }
+
+    private static void test(String name, TestBody body) {
+        try {
+            body.run();
+            passed++;
+            System.out.println("  PASS  " + name);
+        } catch (Throwable t) {
+            failures.add(name + "  ->  " + t);
+            System.out.println("  FAIL  " + name + "  ->  " + t);
+        }
+    }
+
+    // ================================================================== assertions
+
+    private static void check(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    private static void eq(Object expected, Object actual) {
+        boolean same = expected instanceof BigDecimal && actual instanceof BigDecimal
+                ? ((BigDecimal) expected).compareTo((BigDecimal) actual) == 0
+                : expected == null ? actual == null : expected.equals(actual);
+        if (!same) {
+            throw new AssertionError("expected <" + expected + "> but was <" + actual + ">");
+        }
+    }
+
+    private static <T extends Throwable> T expect(Class<T> type, TestBody body) throws Exception {
+        try {
+            body.run();
+        } catch (Throwable t) {
+            if (type.isInstance(t)) {
+                return type.cast(t);
+            }
+            throw new AssertionError("expected " + type.getSimpleName() + " but got " + t, t);
+        }
+        throw new AssertionError("expected " + type.getSimpleName() + " but nothing was thrown");
+    }
+
+    private static BigDecimal money(String s) {
+        return new BigDecimal(s);
+    }
+
+    // ================================================================== helpers
+
+    private static void setUpDatabase() throws Exception {
+        String schema = new String(Files.readAllBytes(Paths.get("sql", "schema.sql")), StandardCharsets.UTF_8)
+                .replace("banking_db", TEST_DB)
+                .replaceAll("(?m)^\\s*--.*$", "");
+        try (Connection con = DriverManager.getConnection(SERVER + "/" + OPTIONS, USER, PASSWORD);
+             Statement st = con.createStatement()) {
+            st.executeUpdate("DROP DATABASE IF EXISTS " + TEST_DB);
+            for (String sql : schema.split(";")) {
+                if (!sql.trim().isEmpty()) {
+                    st.execute(sql);
+                }
+            }
+        }
+        System.out.println("Test database " + TEST_DB + " created from sql/schema.sql");
+    }
+
+    private static Connection raw() throws SQLException {
+        return DriverManager.getConnection(TEST_URL, USER, PASSWORD);
+    }
+
+    private static int count(String sql) throws SQLException {
+        try (Connection con = raw(); Statement st = con.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            rs.next();
+            return rs.getInt(1);
+        }
+    }
+
+    private static int txnCount(long account) throws SQLException {
+        return count("SELECT COUNT(*) FROM transactions WHERE account_number = " + account);
+    }
+
+    private static String email() {
+        return "user" + (++emailCounter) + "_" + System.nanoTime() + "@test.com";
+    }
+
+    private static int newCustomer() throws SQLException {
+        return bank.createCustomer("Test User", email(), "9876543210");
+    }
+
+    private static long newAccount(String type) throws Exception {
+        return bank.createAccount(newCustomer(), type);
+    }
+
+    private static long fundedAccount(String type, String amount) throws Exception {
+        long acc = newAccount(type);
+        bank.deposit(acc, money(amount));
+        return acc;
+    }
+
+    private static String repeat(char c, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) {
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    // ================================================================== customers
+
+    private static void createCustomerHappyPath() throws Exception {
+        int id = bank.createCustomer("  Aisha Khan  ", "  Aisha.Khan@Example.COM ", "+919876543210");
+        check(id > 0, "id should be positive");
+        Customer c = bank.searchCustomer(id);
+        eq("Aisha Khan", c.getCustomerName());
+        eq("aisha.khan@example.com", c.getEmail());
+        eq("+919876543210", c.getPhone());
+    }
+
+    private static void customerIdsUnique() throws Exception {
+        int a = newCustomer();
+        int b = newCustomer();
+        check(b > a, "second id " + b + " should be greater than " + a);
+    }
+
+    private static void duplicateEmail() throws Exception {
+        String e = email();
+        bank.createCustomer("First", e, "1234567");
+        IllegalArgumentException ex = expect(IllegalArgumentException.class,
+                () -> bank.createCustomer("Second", e, "1234567"));
+        check(ex.getMessage().contains("already exists"), ex.getMessage());
+        eq(1, count("SELECT COUNT(*) FROM customers WHERE email = '" + e + "'"));
+    }
+
+    private static void duplicateEmailDifferentCase() throws Exception {
+        bank.createCustomer("First", "case.test@example.com", "1234567");
+        expect(IllegalArgumentException.class,
+                () -> bank.createCustomer("Second", "  CASE.Test@Example.com ", "1234567"));
+    }
+
+    private static void blankName() throws Exception {
+        expect(IllegalArgumentException.class, () -> bank.createCustomer("", email(), "1234567"));
+        expect(IllegalArgumentException.class, () -> bank.createCustomer("    ", email(), "1234567"));
+        expect(IllegalArgumentException.class, () -> bank.createCustomer(null, email(), "1234567"));
+    }
+
+    private static void nameLength() throws Exception {
+        bank.createCustomer(repeat('a', 100), email(), "1234567");
+        bank.createCustomer("  " + repeat('b', 100) + "  ", email(), "1234567");   // 100 after trim
+        expect(IllegalArgumentException.class, () -> bank.createCustomer(repeat('c', 101), email(), "1234567"));
+    }
+
+    private static void badEmails() throws Exception {
+        String[] bad = {"", "plainaddress", "a@b", "@example.com", "user@", "user@@example.com",
+                "user name@example.com", "user@example", "user@example.c", null};
+        for (String e : bad) {
+            expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", e, "1234567"));
+        }
+    }
+
+    private static void longEmail() throws Exception {
+        String e = repeat('x', 92) + "@test.com";   // 101 chars
+        expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", e, "1234567"));
+    }
+
+    private static void badPhones() throws Exception {
+        String[] bad = {"", "123456", "123456789012345", "12345abc", "98765-43210", "+", "++1234567", "phone", null};
+        for (String p : bad) {
+            expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", email(), p));
+        }
+    }
+
+    private static void goodPhones() throws Exception {
+        bank.createCustomer("Name", email(), "1234567");
+        bank.createCustomer("Name", email(), "12345678901234");
+        bank.createCustomer("Name", email(), "+12345678901234");   // 15 chars fits VARCHAR(15)
+        bank.createCustomer("Name", email(), " 9876543210 ");
+    }
+
+    private static void sqlInjectionIsData() throws Exception {
+        String evil = "Robert'); DROP TABLE customers;--";
+        int id = bank.createCustomer(evil, email(), "1234567");
+        eq(evil, bank.searchCustomer(id).getCustomerName());
+        check(count("SELECT COUNT(*) FROM customers") > 0, "customers table must still exist");
+        expect(InvalidAccountException.class, () -> bank.searchCustomer("x' OR '1'='1@a.com"));
+    }
+
+    private static void searchCustomerOverloads() throws Exception {
+        String e = email();
+        int id = bank.createCustomer("Search Me", e, "1234567");
+        eq(id, bank.searchCustomer(id).getCustomerId());
+        eq(id, bank.searchCustomer(e.toUpperCase()).getCustomerId());
+        eq(id, bank.searchCustomer("  " + e + "  ").getCustomerId());
+    }
+
+    private static void searchMissingCustomer() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.searchCustomer(999999));
+        expect(InvalidAccountException.class, () -> bank.searchCustomer(0));
+        expect(InvalidAccountException.class, () -> bank.searchCustomer(-5));
+        expect(InvalidAccountException.class, () -> bank.searchCustomer("nobody@nowhere.com"));
+    }
+
+    private static void searchBlankEmail() throws Exception {
+        expect(IllegalArgumentException.class, () -> bank.searchCustomer("   "));
+        expect(IllegalArgumentException.class, () -> bank.searchCustomer((String) null));
+    }
+
+    // ================================================================== accounts
+
+    private static void createAccounts() throws Exception {
+        int cust = newCustomer();
+        long s = bank.createAccount(cust, "Savings");
+        long c = bank.createAccount(cust, "Current");
+        Account sa = bank.searchAccount(s);
+        Account ca = bank.searchAccount(c);
+        check(sa instanceof SavingsAccount, "should be SavingsAccount");
+        check(ca instanceof CurrentAccount, "should be CurrentAccount");
+        eq(money("0.00"), sa.getBalance());
+        eq(money("0.00"), ca.getBalance());
+        eq(LocalDate.now(), sa.getCreatedDate());
+        eq(10, String.valueOf(s).length());
+        eq(cust, sa.getCustomerId());
+    }
+
+    private static void accountTypeCaseInsensitive() throws Exception {
+        int cust = newCustomer();
+        eq("Savings", bank.searchAccount(bank.createAccount(cust, "  SAVINGS ")).getAccountType());
+        eq("Current", bank.searchAccount(bank.createAccount(cust, "current")).getAccountType());
+    }
+
+    private static void badAccountType() throws Exception {
+        int cust = newCustomer();
+        for (String t : new String[] {"Fixed", "", "   ", "Saving", "Savings Account", null}) {
+            expect(IllegalArgumentException.class, () -> bank.createAccount(cust, t));
+        }
+        eq(0, bank.getAccountsOfCustomer(cust).size());
+    }
+
+    private static void accountForMissingCustomer() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.createAccount(999999, "Savings"));
+        expect(InvalidAccountException.class, () -> bank.createAccount(0, "Savings"));
+        expect(InvalidAccountException.class, () -> bank.createAccount(-1, "Current"));
+    }
+
+    private static void accountNumbersUnique() throws Exception {
+        int cust = newCustomer();
+        List<Long> numbers = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            numbers.add(bank.createAccount(cust, i % 2 == 0 ? "Savings" : "Current"));
+        }
+        eq(100L, numbers.stream().distinct().count());
+        eq(100, bank.getAccountsOfCustomer(cust).size());
+    }
+
+    private static void accountsOfCustomer() throws Exception {
+        int cust = newCustomer();
+        bank.createAccount(cust, "Savings");
+        bank.createAccount(cust, "Current");
+        bank.createAccount(cust, "Savings");
+        eq(3, bank.getAccountsOfCustomer(cust).size());
+        eq(0, bank.getAccountsOfCustomer(newCustomer()).size());
+        eq(0, bank.getAccountsOfCustomer(999999).size());
+    }
+
+    private static void searchMissingAccount() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.searchAccount(1L));
+        expect(InvalidAccountException.class, () -> bank.checkBalance(-1L));
+        expect(InvalidAccountException.class, () -> bank.checkBalance(Long.MAX_VALUE));
+    }
+
+    // ================================================================== deposit
+
+    private static void depositHappyPath() throws Exception {
+        long acc = newAccount("Savings");
+        bank.deposit(acc, money("1000"));
+        bank.deposit(acc, money("250.75"));
+        eq(money("1250.75"), bank.checkBalance(acc));
+        List<Transaction> h = bank.getTransactionHistory(acc);
+        eq(2, h.size());
+        check(h.stream().allMatch(t -> Transaction.DEPOSIT.equals(t.getTransactionType())), "all deposits");
+        check(h.stream().allMatch(t -> t.getTransactionReference().startsWith("DEP-")), "DEP- reference");
+    }
+
+    private static void depositNonPositive() throws Exception {
+        long acc = newAccount("Savings");
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0.00")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("-1")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("-0.01")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, null));
+        eq(money("0"), bank.checkBalance(acc));
+        eq(0, txnCount(acc));
+    }
+
+    private static void depositDecimals() throws Exception {
+        long acc = newAccount("Savings");
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("10.555")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0.001")));
+        bank.deposit(acc, money("0.01"));
+        bank.deposit(acc, money("100.500"));
+        bank.deposit(acc, money("1E+3"));
+        eq(money("1100.51"), bank.checkBalance(acc));
+    }
+
+    private static void depositMissingAccount() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.deposit(1L, money("100")));
+        expect(InvalidAccountException.class, () -> bank.deposit(0L, money("100")));
+        eq(0, count("SELECT COUNT(*) FROM transactions WHERE account_number IN (0, 1)"));
+    }
+
+    private static void depositTooLarge() throws Exception {
+        long acc = newAccount("Current");
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("10000000000")));
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("1E+20")));
+        bank.deposit(acc, BankingOperations.MAX_BALANCE);
+        eq(BankingOperations.MAX_BALANCE, bank.checkBalance(acc));
+    }
+
+    private static void depositOverflowsBalance() throws Exception {
+        long acc = fundedAccount("Current", "9999999999.00");
+        IllegalArgumentException ex = expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("1.00")));
+        check(ex.getMessage().contains("cannot hold more"), ex.getMessage());
+        eq(money("9999999999.00"), bank.checkBalance(acc));
+        eq(1, txnCount(acc));
+        bank.deposit(acc, money("0.99"));   // exactly the maximum is fine
+        eq(BankingOperations.MAX_BALANCE, bank.checkBalance(acc));
+    }
+
+    private static void depositWithReference() throws Exception {
+        long acc = newAccount("Savings");
+        bank.deposit(acc, money("50"), "CHQ-000123");
+        eq("CHQ-000123", bank.getTransactionHistory(acc).get(0).getTransactionReference());
+        bank.deposit(acc, money("50"), "   ");   // blank -> generated reference
+        check(bank.getTransactionHistory(acc).get(0).getTransactionReference().startsWith("DEP-"), "generated ref");
+        expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("50"), repeat('R', 51)));
+        eq(money("100"), bank.checkBalance(acc));
+    }
+
+    private static void failedDepositNoRow() throws Exception {
+        long acc = newAccount("Savings");
+        int before = count("SELECT COUNT(*) FROM transactions");
+        try {
+            bank.deposit(acc, money("-5"));
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            bank.deposit(42L, money("5"));
+        } catch (InvalidAccountException expected) {
+            // expected
+        }
+        eq(before, count("SELECT COUNT(*) FROM transactions"));
+    }
+
+    // ================================================================== withdraw
+
+    private static void withdrawHappyPath() throws Exception {
+        long acc = fundedAccount("Savings", "1000");
+        bank.withdraw(acc, money("300.25"));
+        eq(money("699.75"), bank.checkBalance(acc));
+        Transaction t = bank.getTransactionHistory(acc).get(0);
+        eq(Transaction.WITHDRAWAL, t.getTransactionType());
+        eq(money("300.25"), t.getAmount());
+        check(t.getTransactionReference().startsWith("WDR-"), "WDR- reference");
+    }
+
+    private static void withdrawExactBalance() throws Exception {
+        long acc = fundedAccount("Savings", "500.50");
+        bank.withdraw(acc, money("500.50"));
+        eq(money("0.00"), bank.checkBalance(acc));
+    }
+
+    private static void withdrawInsufficient() throws Exception {
+        long acc = fundedAccount("Savings", "100");
+        InsufficientBalanceException ex = expect(InsufficientBalanceException.class,
+                () -> bank.withdraw(acc, money("100.01")));
+        check(ex.getMessage().contains("Available: 100.00"), ex.getMessage());
+        eq(money("100"), bank.checkBalance(acc));
+        eq(1, txnCount(acc));
+    }
+
+    private static void withdrawFromEmpty() throws Exception {
+        long acc = newAccount("Current");
+        expect(InsufficientBalanceException.class, () -> bank.withdraw(acc, money("0.01")));
+        eq(0, txnCount(acc));
+    }
+
+    private static void withdrawNonPositive() throws Exception {
+        long acc = fundedAccount("Savings", "100");
+        expect(IllegalArgumentException.class, () -> bank.withdraw(acc, money("0")));
+        expect(IllegalArgumentException.class, () -> bank.withdraw(acc, money("-50")));
+        expect(IllegalArgumentException.class, () -> bank.withdraw(acc, money("1.001")));
+        eq(money("100"), bank.checkBalance(acc));
+    }
+
+    private static void withdrawMissingAccount() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.withdraw(123L, money("1")));
+    }
+
+    private static void withdrawalLimits() throws Exception {
+        long savings = fundedAccount("Savings", "100000");
+        IllegalArgumentException ex = expect(IllegalArgumentException.class,
+                () -> bank.withdraw(savings, money("50000.01")));
+        check(ex.getMessage().contains("Savings"), ex.getMessage());
+        bank.withdraw(savings, money("50000.00"));
+        eq(money("50000"), bank.checkBalance(savings));
+
+        long current = fundedAccount("Current", "300000");
+        bank.withdraw(current, money("150000"));
+        expect(IllegalArgumentException.class, () -> bank.withdraw(current, money("200000.01")));
+        eq(money("150000"), bank.checkBalance(current));
+    }
+
+    // ================================================================== transfer
+
+    private static void transferHappyPath() throws Exception {
+        long a = fundedAccount("Savings", "1000");
+        long b = newAccount("Current");
+        bank.transfer(a, b, money("400"));
+        eq(money("600"), bank.checkBalance(a));
+        eq(money("400"), bank.checkBalance(b));
+
+        Transaction debit = bank.getTransactionHistory(a).get(0);
+        Transaction credit = bank.getTransactionHistory(b).get(0);
+        eq(Transaction.TRANSFER, debit.getTransactionType());
+        eq(money("-400"), debit.getAmount());
+        eq(money("400"), credit.getAmount());
+        eq(debit.getTransactionReference(), credit.getTransactionReference());
+        check(debit.getTransactionReference().startsWith("TRF-"), "TRF- reference");
+        eq(2, count("SELECT COUNT(*) FROM transactions WHERE transaction_reference = '"
+                + debit.getTransactionReference() + "'"));
+    }
+
+    private static void transferReverseLockOrder() throws Exception {
+        long x = fundedAccount("Savings", "500");
+        long y = fundedAccount("Savings", "500");
+        long high = Math.max(x, y);
+        long low = Math.min(x, y);
+        bank.transfer(high, low, money("200"));
+        eq(money("300"), bank.checkBalance(high));
+        eq(money("700"), bank.checkBalance(low));
+    }
+
+    private static void transferSameAccount() throws Exception {
+        long a = fundedAccount("Savings", "100");
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, a, money("10")));
+        eq(money("100"), bank.checkBalance(a));
+        eq(1, txnCount(a));
+    }
+
+    private static void transferMissingSender() throws Exception {
+        long b = newAccount("Savings");
+        expect(InvalidAccountException.class, () -> bank.transfer(7L, b, money("10")));
+        eq(0, txnCount(b));
+    }
+
+    private static void transferMissingReceiver() throws Exception {
+        long a = fundedAccount("Savings", "100");
+        expect(InvalidAccountException.class, () -> bank.transfer(a, 7L, money("10")));
+        expect(InvalidAccountException.class, () -> bank.transfer(a, 99999999999L, money("10")));
+        eq(money("100"), bank.checkBalance(a));
+        eq(1, txnCount(a));
+    }
+
+    private static void transferInsufficient() throws Exception {
+        long a = fundedAccount("Savings", "100");
+        long b = fundedAccount("Savings", "50");
+        expect(InsufficientBalanceException.class, () -> bank.transfer(a, b, money("100.01")));
+        eq(money("100"), bank.checkBalance(a));
+        eq(money("50"), bank.checkBalance(b));
+        eq(1, txnCount(a));
+        eq(1, txnCount(b));
+    }
+
+    private static void transferFullBalance() throws Exception {
+        long a = fundedAccount("Savings", "123.45");
+        long b = newAccount("Savings");
+        bank.transfer(a, b, money("123.45"));
+        eq(money("0"), bank.checkBalance(a));
+        eq(money("123.45"), bank.checkBalance(b));
+    }
+
+    private static void transferBadAmounts() throws Exception {
+        long a = fundedAccount("Savings", "100");
+        long b = newAccount("Savings");
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("0")));
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("-10")));
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("1.234")));
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, b, null));
+        eq(money("100"), bank.checkBalance(a));
+        eq(0, txnCount(b));
+    }
+
+    private static void transferReceiverOverflow() throws Exception {
+        long a = fundedAccount("Current", "100");
+        long b = fundedAccount("Current", "9999999999.00");
+        expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("5")));
+        eq(money("100"), bank.checkBalance(a));
+        eq(money("9999999999.00"), bank.checkBalance(b));
+        eq(1, txnCount(a));
+    }
+
+    /**
+     * Forces the fourth step of a transfer (the receiver's credit row) to fail with a database trigger.
+     * By then both balances have been updated and the debit row inserted, so this proves rollback() undoes them.
+     */
+    private static void transferRollbackOnFailure() throws Exception {
+        long a = fundedAccount("Savings", "1000");
+        long b = fundedAccount("Savings", "200");
+        try (Connection con = raw(); Statement st = con.createStatement()) {
+            st.execute("DROP TRIGGER IF EXISTS fail_credit");
+            st.execute("CREATE TRIGGER fail_credit BEFORE INSERT ON transactions FOR EACH ROW "
+                    + "BEGIN IF NEW.account_number = " + b + " AND NEW.transaction_type = 'TRANSFER' THEN "
+                    + "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Simulated failure while recording credit'; "
+                    + "END IF; END");
+        }
+        try {
+            SQLException ex = expect(SQLException.class, () -> bank.transfer(a, b, money("300")));
+            check(ex.getMessage().contains("Simulated failure"), ex.getMessage());
+            eq(money("1000"), bank.checkBalance(a));
+            eq(money("200"), bank.checkBalance(b));
+            eq(1, txnCount(a));   // only the original deposit: the debit row was rolled back
+            eq(1, txnCount(b));
+        } finally {
+            try (Connection con = raw(); Statement st = con.createStatement()) {
+                st.execute("DROP TRIGGER IF EXISTS fail_credit");
+            }
+        }
+        bank.transfer(a, b, money("300"));   // works again once the fault is removed
+        eq(money("700"), bank.checkBalance(a));
+        eq(money("500"), bank.checkBalance(b));
+    }
+
+    private static void transferConservesMoney() throws Exception {
+        long[] acc = {fundedAccount("Savings", "1000"), fundedAccount("Current", "1000"), fundedAccount("Savings", "1000")};
+        int ok = 0;
+        for (int i = 0; i < 60; i++) {
+            long from = acc[i % 3];
+            long to = acc[(i + 1 + i / 3) % 3];
+            if (from == to) {
+                continue;
+            }
+            try {
+                bank.transfer(from, to, money(String.valueOf(37 + i * 13)));
+                ok++;
+            } catch (InsufficientBalanceException ignored) {
+                // some transfers are expected to bounce
+            }
+        }
+        BigDecimal total = BigDecimal.ZERO;
+        for (long a : acc) {
+            total = total.add(bank.checkBalance(a));
+            check(bank.checkBalance(a).signum() >= 0, "balance never negative");
+        }
+        eq(money("3000"), total);
+        check(ok > 0, "some transfers should succeed");
+    }
+
+    // ================================================================== history
+
+    private static void historyMissingAccount() throws Exception {
+        expect(InvalidAccountException.class, () -> bank.getTransactionHistory(5L));
+    }
+
+    private static void historyEmpty() throws Exception {
+        eq(0, bank.getTransactionHistory(newAccount("Savings")).size());
+    }
+
+    private static void historyOrderAndFields() throws Exception {
+        long a = newAccount("Savings");
+        bank.deposit(a, money("100"), "FIRST");
+        bank.deposit(a, money("200"), "SECOND");
+        bank.withdraw(a, money("50"));
+        List<Transaction> h = bank.getTransactionHistory(a);
+        eq(3, h.size());
+        eq(Transaction.WITHDRAWAL, h.get(0).getTransactionType());
+        eq("SECOND", h.get(1).getTransactionReference());
+        eq("FIRST", h.get(2).getTransactionReference());
+        for (Transaction t : h) {
+            check(t.getTransactionDate() != null, "date present");
+            check(t.getTransactionReference() != null, "reference present");
+            check(t.getTransactionId() > 0, "id present");
+        }
+        check(!h.get(0).getTransactionDate().isBefore(h.get(2).getTransactionDate()), "newest first");
+    }
+
+    private static void historyTransferSides() throws Exception {
+        long a = fundedAccount("Savings", "500");
+        long b = newAccount("Savings");
+        bank.transfer(a, b, money("125"));
+        eq("TRANSFER (DEBIT)", bank.getTransactionHistory(a).get(0).getDisplayType());
+        eq("TRANSFER (CREDIT)", bank.getTransactionHistory(b).get(0).getDisplayType());
+    }
+
+    private static void historyStreamsSummary() throws Exception {
+        long a = newAccount("Savings");
+        long b = fundedAccount("Savings", "1000");
+        bank.deposit(a, money("500"));
+        bank.deposit(a, money("250"));
+        bank.withdraw(a, money("100"));
+        bank.transfer(a, b, money("150"));
+        bank.transfer(b, a, money("40"));
+        List<Transaction> h = bank.getTransactionHistory(a);
+
+        List<Transaction> deposits = h.stream()
+                .filter(t -> Transaction.DEPOSIT.equals(t.getTransactionType()))
+                .collect(Collectors.toList());
+        eq(2, deposits.size());
+
+        BigDecimal in = h.stream().filter(t -> !t.isDebit())
+                .map(Transaction::getAbsoluteAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal out = h.stream().filter(Transaction::isDebit)
+                .map(Transaction::getAbsoluteAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
+        eq(money("790"), in);    // 500 + 250 + 40
+        eq(money("250"), out);   // 100 + 150
+        eq(bank.checkBalance(a), in.subtract(out));
+    }
+
+    // ================================================================== concurrency
+
+    private static int runParallel(int threads, TestBody body) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger ok = new AtomicInteger();
+        List<Throwable> unexpected = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            pool.submit(() -> {
+                try {
+                    start.await();
+                    body.run();
+                    ok.incrementAndGet();
+                } catch (InsufficientBalanceException expected) {
+                    // a bounced operation is a valid outcome
+                } catch (Throwable t) {
+                    synchronized (unexpected) {
+                        unexpected.add(t);
+                    }
+                }
+                return null;
+            });
+        }
+        start.countDown();
+        pool.shutdown();
+        check(pool.awaitTermination(60, TimeUnit.SECONDS), "threads did not finish (deadlock?)");
+        check(unexpected.isEmpty(), "unexpected errors: " + unexpected);
+        return ok.get();
+    }
+
+    private static void concurrentWithdrawals() throws Exception {
+        long acc = fundedAccount("Savings", "500");
+        int ok = runParallel(10, () -> bank.withdraw(acc, money("100")));
+        eq(5, ok);
+        eq(money("0"), bank.checkBalance(acc));
+        eq(5, count("SELECT COUNT(*) FROM transactions WHERE transaction_type = 'WITHDRAWAL' AND account_number = " + acc));
+    }
+
+    private static void concurrentOppositeTransfers() throws Exception {
+        long a = fundedAccount("Savings", "10000");
+        long b = fundedAccount("Savings", "10000");
+        AtomicInteger n = new AtomicInteger();
+        runParallel(40, () -> {
+            if (n.getAndIncrement() % 2 == 0) {
+                bank.transfer(a, b, money("10"));
+            } else {
+                bank.transfer(b, a, money("10"));
+            }
+        });
+        eq(money("20000"), bank.checkBalance(a).add(bank.checkBalance(b)));
+        eq(money("10000"), bank.checkBalance(a));
+    }
+
+    private static void concurrentDeposits() throws Exception {
+        long acc = newAccount("Current");
+        int ok = runParallel(50, () -> bank.deposit(acc, money("10")));
+        eq(50, ok);
+        eq(money("500"), bank.checkBalance(acc));
+    }
+
+    // ================================================================== models
+
+    private static void accountFactory() throws Exception {
+        Account s = Account.of("Savings", 1L, 1, BigDecimal.ZERO, LocalDate.now());
+        Account c = Account.of("current", 2L, 1, BigDecimal.ZERO, LocalDate.now());
+        check(s instanceof SavingsAccount, "savings subclass");
+        check(c instanceof CurrentAccount, "current subclass");
+        eq(money("50000"), s.getWithdrawalLimit());
+        eq(money("200000"), c.getWithdrawalLimit());
+        check(s.toString().contains("Savings"), "toString shows type");
+    }
+
+    private static void transactionHelpers() throws Exception {
+        Transaction debit = new Transaction(1, 1L, Transaction.TRANSFER, money("-5"), "R", java.time.LocalDateTime.now());
+        Transaction credit = new Transaction(2, 1L, Transaction.TRANSFER, money("5"), "R", java.time.LocalDateTime.now());
+        Transaction wd = new Transaction(3, 1L, Transaction.WITHDRAWAL, money("5"), "W", java.time.LocalDateTime.now());
+        Transaction dep = new Transaction(4, 1L, Transaction.DEPOSIT, money("5"), "D", java.time.LocalDateTime.now());
+        check(debit.isDebit() && wd.isDebit(), "debit flags");
+        check(!credit.isDebit() && !dep.isDebit(), "credit flags");
+        eq(money("5"), debit.getAbsoluteAmount());
+        eq("TRANSFER (DEBIT)", debit.getDisplayType());
+        eq("DEPOSIT", dep.getDisplayType());
+    }
+
+    // ================================================================== console (Main) end to end
+
+    /** Runs Main in a separate JVM with the given keyboard input and returns everything it printed. */
+    private static String runApp(String input, String classpath, String dbUrl, File workDir) throws Exception {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(Paths.get(System.getProperty("java.home"), "bin", "java").toString());
+        cmd.add("-cp");
+        cmd.add(classpath);
+        cmd.add("-Ddb.url=" + dbUrl);
+        cmd.add("-Ddb.user=" + USER);
+        cmd.add("-Ddb.password=" + PASSWORD);
+        cmd.add("com.banking.Main");
+        ProcessBuilder pb = new ProcessBuilder(cmd).redirectErrorStream(true);
+        if (workDir != null) {
+            pb.directory(workDir);
+        }
+        Process p = pb.start();
+        try (OutputStream os = p.getOutputStream()) {
+            os.write(input.getBytes(StandardCharsets.UTF_8));
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream is = p.getInputStream()) {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = is.read(buf)) != -1) {
+                out.write(buf, 0, r);
+            }
+        }
+        check(p.waitFor(60, TimeUnit.SECONDS), "app did not exit");
+        String text = new String(out.toByteArray(), StandardCharsets.UTF_8);
+        check(!text.contains("Exception in thread"), "app crashed:\n" + text);
+        check(!text.contains("\tat com.banking"), "stack trace printed:\n" + text);
+        return text;
+    }
+
+    private static String runApp(String input) throws Exception {
+        return runApp(input, System.getProperty("java.class.path"), TEST_URL, null);
+    }
+
+    private static String lines(String... l) {
+        return String.join(System.lineSeparator(), l) + System.lineSeparator();
+    }
+
+    private static void contains(String out, String expected) {
+        check(out.contains(expected), "output should contain [" + expected + "]\n----- output -----\n" + out);
+    }
+
+    private static long accountFrom(String out, int index) {
+        String marker = "Account number: ";
+        int pos = -1;
+        for (int i = 0; i <= index; i++) {
+            pos = out.indexOf(marker, pos + 1);
+        }
+        int start = pos + marker.length();
+        int end = start;
+        while (end < out.length() && Character.isDigit(out.charAt(end))) {
+            end++;
+        }
+        return Long.parseLong(out.substring(start, end));
+    }
+
+    private static void consoleHappyPath() throws Exception {
+        String e1 = email();
+        String e2 = email();
+        String out = runApp(lines("1", "Console One", e1, "9876543210", "9"));
+        contains(out, "BANKING MANAGEMENT SYSTEM");
+        contains(out, "Customer created successfully. Customer ID: ");
+        int id1 = bank.searchCustomer(e1).getCustomerId();
+        int id2 = bank.createCustomer("Console Two", e2, "9876543211");
+
+        out = runApp(lines("2", String.valueOf(id1), "Savings", "2", String.valueOf(id2), "current", "9"));
+        long a = accountFrom(out, 0);
+        long b = accountFrom(out, 1);
+
+        out = runApp(lines(
+                "4", String.valueOf(a), "1000",
+                "5", String.valueOf(a), "250.50",
+                "6", String.valueOf(a),
+                "7", String.valueOf(a), String.valueOf(b), "300",
+                "3", String.valueOf(id1),
+                "3", e2.toUpperCase(),
+                "8", String.valueOf(a), "",
+                "8", String.valueOf(b), "transfer",
+                "9"));
+        contains(out, "Deposit successful. New balance: 1000.00");
+        contains(out, "Withdrawal successful. New balance: 749.50");
+        contains(out, "Balance     : 749.50");
+        contains(out, "Transfer successful. Sender balance: 449.50");
+        contains(out, "Name        : Console One");
+        contains(out, "Name        : Console Two");
+        contains(out, "TRANSFER (DEBIT)");
+        contains(out, "TRANSFER (CREDIT)");
+        contains(out, "Total in     : 1000.00");
+        contains(out, "Total out    : 550.50");
+        contains(out, "Thank you for using the Banking Management System.");
+    }
+
+    private static void consoleBadMenuInput() throws Exception {
+        String out = runApp(lines("abc", "", "   ", "0", "10", "-1", "99999999999", "4.5", "9"));
+        int invalidNumber = out.split("Invalid number", -1).length - 1;
+        int invalidChoice = out.split("Invalid choice", -1).length - 1;
+        eq(5, invalidNumber);   // abc, blank, spaces, 99999999999 (too big for int), 4.5
+        eq(3, invalidChoice);   // 0, 10, -1
+        contains(out, "Thank you for using");
+    }
+
+    private static void consoleBadValues() throws Exception {
+        long acc = fundedAccount("Savings", "100");
+        String out = runApp(lines(
+                "4", "not-a-number", "12a", String.valueOf(acc), "abc", "12.345", "-5",   // deposit -5
+                "4", String.valueOf(acc), "0",                                            // deposit 0
+                "5", String.valueOf(acc), "1000",                                         // insufficient
+                "6", "1",                                                                 // missing account
+                "7", String.valueOf(acc), String.valueOf(acc), "5",                       // same account
+                "2", "999999", "Savings",                                                 // missing customer
+                "2", "1", "Fixed",                                                        // bad type
+                "1", "X", "not-an-email", "123",                                          // bad email
+                "1", "", "Y", "y@test.com", "12",                                         // blank name re-prompt, bad phone
+                "3", "hello",                                                             // not id or email
+                "3", "12345678901",                                                       // id too long
+                "9"));
+        contains(out, "Invalid number. Please enter digits only.");
+        contains(out, "Invalid amount. Example: 2500.50");
+        contains(out, "Amount can have at most 2 decimal places.");
+        contains(out, "Error: Amount must be greater than zero.");
+        contains(out, "Error: Insufficient balance in account " + acc);
+        contains(out, "Error: Account 1 does not exist.");
+        contains(out, "Error: Sender and receiver accounts must be different.");
+        contains(out, "Error: Customer ID 999999 does not exist.");
+        contains(out, "Error: Account type must be Savings or Current.");
+        contains(out, "Error: Email address is not valid.");
+        contains(out, "Input cannot be empty. Try again.");
+        contains(out, "Error: Phone must be 7 to 14 digits");
+        contains(out, "Error: Enter a numeric customer ID or an email address.");
+        contains(out, "Error: Customer ID 12345678901 does not exist.");
+        contains(out, "Thank you for using");
+        eq(money("100"), bank.checkBalance(acc));
+    }
+
+    private static void consoleHistoryFilter() throws Exception {
+        long acc = fundedAccount("Savings", "100");
+        String out = runApp(lines("8", String.valueOf(acc), "LOANS", "withdrawal", "8", String.valueOf(acc), "deposit", "9"));
+        contains(out, "Unknown filter. Choose ALL, DEPOSIT, WITHDRAWAL or TRANSFER.");
+        contains(out, "No transactions match that filter.");
+        contains(out, "Transactions : 1 (deposits 1, withdrawals 0, transfers 0)");
+    }
+
+    private static void consoleEof() throws Exception {
+        String out = runApp("1" + System.lineSeparator() + "Half Typed");
+        contains(out, "Input closed. Exiting.");
+        out = runApp("");
+        contains(out, "Input closed. Exiting.");
+    }
+
+    private static void consoleDatabaseDown() throws Exception {
+        String badUrl = "jdbc:mysql://localhost:1/" + TEST_DB + OPTIONS + "&connectTimeout=2000";
+        String out = runApp(lines("9"), System.getProperty("java.class.path"), badUrl, null);
+        contains(out, "Cannot connect to the database:");
+        contains(out, "make sure MySQL is running");
+    }
+
+    private static void consoleMissingConfig() throws Exception {
+        // Classpath without the resources folder, started in an empty folder, and no -D overrides.
+        String cp = java.util.Arrays.stream(System.getProperty("java.class.path").split(File.pathSeparator))
+                .filter(e -> !e.replace('\\', '/').endsWith("resources"))
+                .map(e -> new File(e).getAbsolutePath())
+                .collect(Collectors.joining(File.pathSeparator));
+        File empty = Files.createTempDirectory("bms-noconfig").toFile();
+        List<String> cmd = new ArrayList<>();
+        cmd.add(Paths.get(System.getProperty("java.home"), "bin", "java").toString());
+        cmd.add("-cp");
+        cmd.add(cp);
+        cmd.add("com.banking.Main");
+        Process p = new ProcessBuilder(cmd).directory(empty).redirectErrorStream(true).start();
+        p.getOutputStream().close();
+        String out = new String(readAll(p.getInputStream()), StandardCharsets.UTF_8);
+        check(p.waitFor(30, TimeUnit.SECONDS), "app did not exit");
+        contains(out, "Cannot connect to the database: Could not find db.properties");
+        check(!out.contains("Exception in thread"), "crashed:\n" + out);
+    }
+
+    private static byte[] readAll(InputStream is) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int r;
+        while ((r = is.read(buf)) != -1) {
+            out.write(buf, 0, r);
+        }
+        return out.toByteArray();
+    }
+}

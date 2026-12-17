@@ -1,0 +1,6 @@
+out/
+out-test/
+lib/
+target/
+files.txt
+*.class
