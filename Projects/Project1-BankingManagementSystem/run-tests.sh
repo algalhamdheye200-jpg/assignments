@@ -8,5 +8,5 @@ if [ ! -f "$JAR" ]; then
   mkdir -p lib
   curl -fsSL -o "$JAR" https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/8.0.33/mysql-connector-j-8.0.33.jar
 fi
-javac --release 8 -cp "$JAR" -d out-test $(find src test -name "*.java")
+javac --release 8 -Xlint:-options -cp "$JAR" -d out-test $(find src test -name "*.java")
 java -Dtest.server.url="$SERVER" -Dtest.user="$DBUSER" -Dtest.password="$DBPASS" -cp "out-test:resources:$JAR" com.banking.BankingSystemTest

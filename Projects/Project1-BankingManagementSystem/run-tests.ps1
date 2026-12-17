@@ -10,7 +10,7 @@ if (-not (Test-Path $jar)) {
     Invoke-WebRequest "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/8.0.33/mysql-connector-j-8.0.33.jar" -OutFile $jar
 }
 Get-ChildItem src, test -Recurse -Filter *.java | ForEach-Object { $_.FullName } | Set-Content files.txt
-javac --release 8 -cp $jar -d out-test "@files.txt"
+javac --release 8 -Xlint:-options -cp $jar -d out-test "@files.txt"
 if ($LASTEXITCODE -ne 0) { exit 1 }
 java "-Dtest.server.url=$Server" "-Dtest.user=$User" "-Dtest.password=$Password" -cp "out-test;resources;$jar" com.banking.BankingSystemTest
 exit $LASTEXITCODE
