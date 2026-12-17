@@ -32,8 +32,21 @@ import com.banking.model.SavingsAccount;
 import com.banking.model.Transaction;
 import com.banking.operations.BankingOperations;
 
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 /**
- * Edge-case test suite. Plain Java (no JUnit) so it runs with only javac and the MySQL driver.
+ * JUnit 5 edge-case test suite: 69 tests across customers, accounts, deposits, withdrawals,
+ * transfers, history, concurrency, the model classes and the console app.
  *
  * It creates and uses a separate database, banking_test_db, so real data in banking_db is never touched.
  * Server settings come from -Dtest.server.url / -Dtest.user / -Dtest.password
@@ -41,6 +54,8 @@ import com.banking.operations.BankingOperations;
  *
  * Run: see run-tests.ps1 / run-tests.sh in the project root.
  */
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+@DisplayName("Banking Management System")
 public class BankingSystemTest {
 
     private static final String TEST_DB = "banking_test_db";
@@ -51,163 +66,97 @@ public class BankingSystemTest {
     private static final String TEST_URL = SERVER + "/" + TEST_DB + OPTIONS;
 
     private static BankOperations bank;
-    private static int passed;
-    private static final List<String> failures = new ArrayList<>();
     private static int emailCounter;
 
     // ================================================================== runner
 
-    public static void main(String[] args) throws Exception {
+    // ================================================================== JUnit setup
+
+    /** Runs once before all tests: builds banking_test_db from sql/schema.sql and points the app at it. */
+    @BeforeAll
+    static void setUpAll() throws Exception {
         setUpDatabase();
         System.setProperty("db.url", TEST_URL);
         System.setProperty("db.user", USER);
         System.setProperty("db.password", PASSWORD);
         bank = new BankingOperations();
-
-        section("Customer management");
-        test("create customer returns a generated ID and stores trimmed, lower-case email", BankingSystemTest::createCustomerHappyPath);
-        test("customer IDs are unique and increasing", BankingSystemTest::customerIdsUnique);
-        test("duplicate email is rejected", BankingSystemTest::duplicateEmail);
-        test("duplicate email with different case/spaces is rejected", BankingSystemTest::duplicateEmailDifferentCase);
-        test("empty / blank / null name is rejected", BankingSystemTest::blankName);
-        test("name of 100 chars accepted, 101 rejected (checked after trimming)", BankingSystemTest::nameLength);
-        test("names like 123, 1abc, @#$ are rejected; O'Brien, Jean-Luc, José are accepted", BankingSystemTest::nameRules);
-        test("malformed emails are rejected (123, @, .com, a..b@x.com, a@x..com, ...)", BankingSystemTest::badEmails);
-        test("valid email shapes are accepted", BankingSystemTest::goodEmails);
-        test("field validators used by the console return the right messages", BankingSystemTest::fieldValidators);
-        test("email longer than 100 chars is rejected", BankingSystemTest::longEmail);
-        test("bad phone numbers are rejected", BankingSystemTest::badPhones);
-        test("valid phone formats are accepted (7..14 digits, optional +)", BankingSystemTest::goodPhones);
-        test("SQL-injection text is stored as plain data", BankingSystemTest::sqlInjectionIsData);
-        test("search customer by ID and by email (overloads)", BankingSystemTest::searchCustomerOverloads);
-        test("search for a missing customer ID / email throws InvalidAccountException", BankingSystemTest::searchMissingCustomer);
-        test("search by blank email is rejected", BankingSystemTest::searchBlankEmail);
-
-        section("Account management");
-        test("Savings and Current accounts start at 0.00, dated today, 10-digit number", BankingSystemTest::createAccounts);
-        test("account type is case-insensitive and trimmed", BankingSystemTest::accountTypeCaseInsensitive);
-        test("unknown / blank / null account type is rejected", BankingSystemTest::badAccountType);
-        test("account for a non-existent customer (incl. 0 and negative IDs) is rejected", BankingSystemTest::accountForMissingCustomer);
-        test("100 generated account numbers are all unique", BankingSystemTest::accountNumbersUnique);
-        test("customer with several accounts lists all of them; customer with none lists empty", BankingSystemTest::accountsOfCustomer);
-        test("search for a missing account throws InvalidAccountException", BankingSystemTest::searchMissingAccount);
-
-        section("Deposit");
-        test("deposit adds to balance and records a DEPOSIT row", BankingSystemTest::depositHappyPath);
-        test("zero, negative and null deposits are rejected", BankingSystemTest::depositNonPositive);
-        test("more than 2 decimal places rejected; 0.01 and trailing zeros (100.500) accepted", BankingSystemTest::depositDecimals);
-        test("deposit to a missing account is rejected", BankingSystemTest::depositMissingAccount);
-        test("deposit above the DECIMAL(12,2) maximum is rejected", BankingSystemTest::depositTooLarge);
-        test("deposit that would push balance past the maximum is rejected, balance unchanged", BankingSystemTest::depositOverflowsBalance);
-        test("overloaded deposit stores the given reference; too-long reference rejected", BankingSystemTest::depositWithReference);
-        test("failed deposit leaves no transaction row", BankingSystemTest::failedDepositNoRow);
-
-        section("Withdrawal");
-        test("withdrawal subtracts and records a WITHDRAWAL row", BankingSystemTest::withdrawHappyPath);
-        test("withdrawing the exact balance leaves 0.00", BankingSystemTest::withdrawExactBalance);
-        test("withdrawing more than the balance throws InsufficientBalanceException, nothing changes", BankingSystemTest::withdrawInsufficient);
-        test("withdrawal from an empty account fails", BankingSystemTest::withdrawFromEmpty);
-        test("zero / negative withdrawal is rejected", BankingSystemTest::withdrawNonPositive);
-        test("withdrawal from a missing account is rejected", BankingSystemTest::withdrawMissingAccount);
-        test("Savings limit 50,000 per withdrawal; Current allows more (polymorphism)", BankingSystemTest::withdrawalLimits);
-
-        section("Fund transfer");
-        test("transfer moves money and writes debit + credit rows with the same reference", BankingSystemTest::transferHappyPath);
-        test("transfer works when sender number is higher than receiver (lock order)", BankingSystemTest::transferReverseLockOrder);
-        test("transfer to the same account is rejected", BankingSystemTest::transferSameAccount);
-        test("transfer from a missing sender is rejected", BankingSystemTest::transferMissingSender);
-        test("transfer to a missing receiver is rejected and sender is untouched", BankingSystemTest::transferMissingReceiver);
-        test("transfer above the sender's balance is rejected and nothing changes", BankingSystemTest::transferInsufficient);
-        test("transfer of the full balance works", BankingSystemTest::transferFullBalance);
-        test("zero / negative / 3-decimal transfer is rejected", BankingSystemTest::transferBadAmounts);
-        test("transfer that would overflow the receiver is rejected atomically", BankingSystemTest::transferReceiverOverflow);
-        test("ATOMICITY: failure on the last insert rolls back both balances and the debit row", BankingSystemTest::transferRollbackOnFailure);
-        test("money is conserved across many transfers between accounts", BankingSystemTest::transferConservesMoney);
-
-        section("Transaction history");
-        test("history of a missing account is rejected", BankingSystemTest::historyMissingAccount);
-        test("history of a new account is empty", BankingSystemTest::historyEmpty);
-        test("history is newest first and has date, type, amount, reference", BankingSystemTest::historyOrderAndFields);
-        test("history shows TRANSFER (DEBIT) / TRANSFER (CREDIT) on each side", BankingSystemTest::historyTransferSides);
-        test("lambda filter + stream totals give the right summary", BankingSystemTest::historyStreamsSummary);
-
-        section("Concurrency (row locks)");
-        test("10 parallel withdrawals of 100 from 500: exactly 5 succeed, balance 0.00", BankingSystemTest::concurrentWithdrawals);
-        test("40 parallel opposite transfers A<->B: no deadlock, no lost money", BankingSystemTest::concurrentOppositeTransfers);
-        test("50 parallel deposits of 10: no lost updates", BankingSystemTest::concurrentDeposits);
-
-        section("Model classes");
-        test("Account.of builds the right subclass with the right limit", BankingSystemTest::accountFactory);
-        test("Transaction display type / debit flag / absolute amount", BankingSystemTest::transactionHelpers);
-
-        section("Console application (Main) end to end");
-        test("full happy-path session through the menu", BankingSystemTest::consoleHappyPath);
-        test("bad menu input (letters, blank, 0, 10, -1, huge) never crashes the app", BankingSystemTest::consoleBadMenuInput);
-        test("Create Customer re-prompts each bad field (name 123, email 123, duplicate email, phone 12)", BankingSystemTest::consoleCustomerReprompt);
-        test("Create Account re-prompts bad/missing customer ID and bad account type; 0 cancels", BankingSystemTest::consoleAccountReprompt);
-        test("money prompts re-prompt bad account numbers and amounts; business errors return to menu", BankingSystemTest::consoleMoneyReprompt);
-        test("unknown history filter re-prompts", BankingSystemTest::consoleHistoryFilter);
-        test("input ending mid-prompt (EOF) exits cleanly", BankingSystemTest::consoleEof);
-        test("database down at start: clear message, no stack trace", BankingSystemTest::consoleDatabaseDown);
-        test("missing db.properties: clear message, no crash", BankingSystemTest::consoleMissingConfig);
-
-        System.out.println();
-        System.out.println("==============================================");
-        System.out.println("Passed: " + passed + "   Failed: " + failures.size());
-        for (String f : failures) {
-            System.out.println("  FAIL  " + f);
-        }
-        System.out.println("==============================================");
-        System.exit(failures.isEmpty() ? 0 : 1);
     }
 
+    @FunctionalInterface
     private interface TestBody {
         void run() throws Exception;
     }
 
-    private static void section(String name) {
-        System.out.println();
-        System.out.println("--- " + name + " ---");
-    }
-
-    private static void test(String name, TestBody body) {
-        try {
-            body.run();
-            passed++;
-            System.out.println("  PASS  " + name);
-        } catch (Throwable t) {
-            failures.add(name + "  ->  " + t);
-            System.out.println("  FAIL  " + name + "  ->  " + t);
-        }
-    }
-
-    // ================================================================== assertions
+    // ================================================================== assertions (JUnit 5)
 
     private static void check(boolean condition, String message) {
-        if (!condition) {
-            throw new AssertionError(message);
-        }
+        assertTrue(condition, message);
     }
 
+    /** assertEquals, except BigDecimals are compared by value (100.0 equals 100.00). */
     private static void eq(Object expected, Object actual) {
-        boolean same = expected instanceof BigDecimal && actual instanceof BigDecimal
-                ? ((BigDecimal) expected).compareTo((BigDecimal) actual) == 0
-                : expected == null ? actual == null : expected.equals(actual);
-        if (!same) {
-            throw new AssertionError("expected <" + expected + "> but was <" + actual + ">");
+        if (expected instanceof BigDecimal && actual instanceof BigDecimal) {
+            assertEquals(0, ((BigDecimal) expected).compareTo((BigDecimal) actual),
+                    "expected <" + expected + "> but was <" + actual + ">");
+        } else {
+            assertEquals(expected, actual);
         }
     }
 
-    private static <T extends Throwable> T expect(Class<T> type, TestBody body) throws Exception {
+    private static <T extends Throwable> T expect(Class<T> type, TestBody body) {
+        return assertThrows(type, body::run);
+    }
+
+    /**
+     * Classpath for starting Main as its own process: the app's classes, the MySQL driver and resources/.
+     * Built from where those classes were really loaded, so it works under the JUnit console runner,
+     * Maven and VS Code alike (each starts the tests with a different java.class.path).
+     */
+    private static String appClasspath() {
         try {
-            body.run();
-        } catch (Throwable t) {
-            if (type.isInstance(t)) {
-                return type.cast(t);
+            List<String> parts = new ArrayList<>();
+            parts.add(Paths.get(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
+            parts.add(Paths.get(Class.forName("com.mysql.cj.jdbc.Driver").getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
+            File resources = new File("resources");
+            if (resources.isDirectory()) {
+                parts.add(resources.getAbsolutePath());
             }
-            throw new AssertionError("expected " + type.getSimpleName() + " but got " + t, t);
+            return String.join(File.pathSeparator, parts);
+        } catch (Exception e) {
+            throw new IllegalStateException("could not build the app classpath", e);
         }
-        throw new AssertionError("expected " + type.getSimpleName() + " but nothing was thrown");
+    }
+
+    /**
+     * Maven and VS Code copy db.properties into the compiled classes folder. For the missing-config test,
+     * such a folder is copied to a temp folder without that file; anything else is returned as is.
+     */
+    private static String withoutDbProperties(String entry) {
+        File dir = new File(entry).getAbsoluteFile();
+        if (!dir.isDirectory() || !new File(dir, "db.properties").exists()) {
+            return dir.getPath();
+        }
+        try {
+            java.nio.file.Path from = dir.toPath();
+            java.nio.file.Path to = Files.createTempDirectory("bms-classes");
+            try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(from)) {
+                for (java.nio.file.Path src : (Iterable<java.nio.file.Path>) walk::iterator) {
+                    java.nio.file.Path rel = from.relativize(src);
+                    if (rel.toString().equals("db.properties")) {
+                        continue;
+                    }
+                    java.nio.file.Path dst = to.resolve(rel.toString());
+                    if (Files.isDirectory(src)) {
+                        Files.createDirectories(dst);
+                    } else {
+                        Files.copy(src, dst);
+                    }
+                }
+            }
+            return to.toString();
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static BigDecimal money(String s) {
@@ -275,7 +224,11 @@ public class BankingSystemTest {
 
     // ================================================================== customers
 
-    private static void createCustomerHappyPath() throws Exception {
+    @Test
+    @Order(1)
+    @Tag("customer")
+    @DisplayName("Customer: create customer returns a generated ID and stores trimmed, lower-case email")
+    void createCustomerHappyPath() throws Exception {
         int id = bank.createCustomer("  Aisha Khan  ", "  Aisha.Khan@Example.COM ", "+919876543210");
         check(id > 0, "id should be positive");
         Customer c = bank.searchCustomer(id);
@@ -284,13 +237,21 @@ public class BankingSystemTest {
         eq("+919876543210", c.getPhone());
     }
 
-    private static void customerIdsUnique() throws Exception {
+    @Test
+    @Order(2)
+    @Tag("customer")
+    @DisplayName("Customer: customer IDs are unique and increasing")
+    void customerIdsUnique() throws Exception {
         int a = newCustomer();
         int b = newCustomer();
         check(b > a, "second id " + b + " should be greater than " + a);
     }
 
-    private static void duplicateEmail() throws Exception {
+    @Test
+    @Order(3)
+    @Tag("customer")
+    @DisplayName("Customer: duplicate email is rejected")
+    void duplicateEmail() throws Exception {
         String e = email();
         bank.createCustomer("First", e, "1234567");
         IllegalArgumentException ex = expect(IllegalArgumentException.class,
@@ -299,25 +260,41 @@ public class BankingSystemTest {
         eq(1, count("SELECT COUNT(*) FROM customers WHERE email = '" + e + "'"));
     }
 
-    private static void duplicateEmailDifferentCase() throws Exception {
+    @Test
+    @Order(4)
+    @Tag("customer")
+    @DisplayName("Customer: duplicate email with different case/spaces is rejected")
+    void duplicateEmailDifferentCase() throws Exception {
         bank.createCustomer("First", "case.test@example.com", "1234567");
         expect(IllegalArgumentException.class,
                 () -> bank.createCustomer("Second", "  CASE.Test@Example.com ", "1234567"));
     }
 
-    private static void blankName() throws Exception {
+    @Test
+    @Order(5)
+    @Tag("customer")
+    @DisplayName("Customer: empty / blank / null name is rejected")
+    void blankName() throws Exception {
         expect(IllegalArgumentException.class, () -> bank.createCustomer("", email(), "1234567"));
         expect(IllegalArgumentException.class, () -> bank.createCustomer("    ", email(), "1234567"));
         expect(IllegalArgumentException.class, () -> bank.createCustomer(null, email(), "1234567"));
     }
 
-    private static void nameLength() throws Exception {
+    @Test
+    @Order(6)
+    @Tag("customer")
+    @DisplayName("Customer: name of 100 chars accepted, 101 rejected (checked after trimming)")
+    void nameLength() throws Exception {
         bank.createCustomer(repeat('a', 100), email(), "1234567");
         bank.createCustomer("  " + repeat('b', 100) + "  ", email(), "1234567");   // 100 after trim
         expect(IllegalArgumentException.class, () -> bank.createCustomer(repeat('c', 101), email(), "1234567"));
     }
 
-    private static void nameRules() throws Exception {
+    @Test
+    @Order(7)
+    @Tag("customer")
+    @DisplayName("Customer: names like 123, 1abc, @#$ are rejected; O'Brien, Jean-Luc, José are accepted")
+    void nameRules() throws Exception {
         String[] bad = {"123", "1", "1abc", "John3", "@#$", "-Ann", "'Ann", ".", "Robert'); DROP TABLE customers;--", "Ann_Lee"};
         for (String n : bad) {
             expect(IllegalArgumentException.class, () -> bank.createCustomer(n, email(), "1234567"));
@@ -329,7 +306,11 @@ public class BankingSystemTest {
         }
     }
 
-    private static void goodEmails() throws Exception {
+    @Test
+    @Order(9)
+    @Tag("customer")
+    @DisplayName("Customer: valid email shapes are accepted")
+    void goodEmails() throws Exception {
         String[] good = {"a@b.co", "first.last@example.com", "user+tag@mail.example.org", "x_y-z@sub-domain.example.in",
                 "UPPER@EXAMPLE.COM", "a1@b2.io"};
         for (String e : good) {
@@ -337,7 +318,11 @@ public class BankingSystemTest {
         }
     }
 
-    private static void fieldValidators() throws Exception {
+    @Test
+    @Order(10)
+    @Tag("customer")
+    @DisplayName("Customer: field validators used by the console return the right messages")
+    void fieldValidators() throws Exception {
         check(BankingOperations.nameError("123") != null, "name 123");
         check(BankingOperations.nameError("  Aisha Khan ") == null, "good name");
         check(BankingOperations.emailError("123").contains("not valid"), "email 123");
@@ -351,7 +336,11 @@ public class BankingSystemTest {
         eq(null, BankingOperations.normalizeAccountType(null));
     }
 
-    private static void badEmails() throws Exception {
+    @Test
+    @Order(8)
+    @Tag("customer")
+    @DisplayName("Customer: malformed emails are rejected (123, @, .com, a..b@x.com, a@x..com, ...)")
+    void badEmails() throws Exception {
         String[] bad = {"", "   ", "123", "1", "@", ".com", "abc@123", "plainaddress", "a@b", "@example.com", "user@",
                 "user@@example.com", "user name@example.com", "user@example", "user@example.c", "a..b@x.com",
                 ".a@x.com", "a.@x.com", "a@x..com", "a@.com", "a@-x.com", "a@x-.com", "a@x.c0m", "a@x.com.", null};
@@ -360,26 +349,42 @@ public class BankingSystemTest {
         }
     }
 
-    private static void longEmail() throws Exception {
+    @Test
+    @Order(11)
+    @Tag("customer")
+    @DisplayName("Customer: email longer than 100 chars is rejected")
+    void longEmail() throws Exception {
         String e = repeat('x', 92) + "@test.com";   // 101 chars
         expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", e, "1234567"));
     }
 
-    private static void badPhones() throws Exception {
+    @Test
+    @Order(12)
+    @Tag("customer")
+    @DisplayName("Customer: bad phone numbers are rejected")
+    void badPhones() throws Exception {
         String[] bad = {"", "123456", "123456789012345", "12345abc", "98765-43210", "+", "++1234567", "phone", null};
         for (String p : bad) {
             expect(IllegalArgumentException.class, () -> bank.createCustomer("Name", email(), p));
         }
     }
 
-    private static void goodPhones() throws Exception {
+    @Test
+    @Order(13)
+    @Tag("customer")
+    @DisplayName("Customer: valid phone formats are accepted (7..14 digits, optional +)")
+    void goodPhones() throws Exception {
         bank.createCustomer("Name", email(), "1234567");
         bank.createCustomer("Name", email(), "12345678901234");
         bank.createCustomer("Name", email(), "+12345678901234");   // 15 chars fits VARCHAR(15)
         bank.createCustomer("Name", email(), " 9876543210 ");
     }
 
-    private static void sqlInjectionIsData() throws Exception {
+    @Test
+    @Order(14)
+    @Tag("customer")
+    @DisplayName("Customer: SQL-injection text is stored as plain data")
+    void sqlInjectionIsData() throws Exception {
         // An apostrophe is what breaks string-built SQL; with PreparedStatement it is just a character.
         String apostrophe = "O'Brien' OR 'x";
         int id = bank.createCustomer(apostrophe, email(), "1234567");
@@ -388,7 +393,11 @@ public class BankingSystemTest {
         expect(InvalidAccountException.class, () -> bank.searchCustomer("x' OR '1'='1@a.com"));
     }
 
-    private static void searchCustomerOverloads() throws Exception {
+    @Test
+    @Order(15)
+    @Tag("customer")
+    @DisplayName("Customer: search customer by ID and by email (overloads)")
+    void searchCustomerOverloads() throws Exception {
         String e = email();
         int id = bank.createCustomer("Search Me", e, "1234567");
         eq(id, bank.searchCustomer(id).getCustomerId());
@@ -396,21 +405,33 @@ public class BankingSystemTest {
         eq(id, bank.searchCustomer("  " + e + "  ").getCustomerId());
     }
 
-    private static void searchMissingCustomer() throws Exception {
+    @Test
+    @Order(16)
+    @Tag("customer")
+    @DisplayName("Customer: search for a missing customer ID / email throws InvalidAccountException")
+    void searchMissingCustomer() throws Exception {
         expect(InvalidAccountException.class, () -> bank.searchCustomer(999999));
         expect(InvalidAccountException.class, () -> bank.searchCustomer(0));
         expect(InvalidAccountException.class, () -> bank.searchCustomer(-5));
         expect(InvalidAccountException.class, () -> bank.searchCustomer("nobody@nowhere.com"));
     }
 
-    private static void searchBlankEmail() throws Exception {
+    @Test
+    @Order(17)
+    @Tag("customer")
+    @DisplayName("Customer: search by blank email is rejected")
+    void searchBlankEmail() throws Exception {
         expect(IllegalArgumentException.class, () -> bank.searchCustomer("   "));
         expect(IllegalArgumentException.class, () -> bank.searchCustomer((String) null));
     }
 
     // ================================================================== accounts
 
-    private static void createAccounts() throws Exception {
+    @Test
+    @Order(18)
+    @Tag("account")
+    @DisplayName("Account: Savings and Current accounts start at 0.00, dated today, 10-digit number")
+    void createAccounts() throws Exception {
         int cust = newCustomer();
         long s = bank.createAccount(cust, "Savings");
         long c = bank.createAccount(cust, "Current");
@@ -425,13 +446,21 @@ public class BankingSystemTest {
         eq(cust, sa.getCustomerId());
     }
 
-    private static void accountTypeCaseInsensitive() throws Exception {
+    @Test
+    @Order(19)
+    @Tag("account")
+    @DisplayName("Account: account type is case-insensitive and trimmed")
+    void accountTypeCaseInsensitive() throws Exception {
         int cust = newCustomer();
         eq("Savings", bank.searchAccount(bank.createAccount(cust, "  SAVINGS ")).getAccountType());
         eq("Current", bank.searchAccount(bank.createAccount(cust, "current")).getAccountType());
     }
 
-    private static void badAccountType() throws Exception {
+    @Test
+    @Order(20)
+    @Tag("account")
+    @DisplayName("Account: unknown / blank / null account type is rejected")
+    void badAccountType() throws Exception {
         int cust = newCustomer();
         for (String t : new String[] {"Fixed", "", "   ", "Saving", "Savings Account", null}) {
             expect(IllegalArgumentException.class, () -> bank.createAccount(cust, t));
@@ -439,13 +468,21 @@ public class BankingSystemTest {
         eq(0, bank.getAccountsOfCustomer(cust).size());
     }
 
-    private static void accountForMissingCustomer() throws Exception {
+    @Test
+    @Order(21)
+    @Tag("account")
+    @DisplayName("Account: account for a non-existent customer (incl. 0 and negative IDs) is rejected")
+    void accountForMissingCustomer() throws Exception {
         expect(InvalidAccountException.class, () -> bank.createAccount(999999, "Savings"));
         expect(InvalidAccountException.class, () -> bank.createAccount(0, "Savings"));
         expect(InvalidAccountException.class, () -> bank.createAccount(-1, "Current"));
     }
 
-    private static void accountNumbersUnique() throws Exception {
+    @Test
+    @Order(22)
+    @Tag("account")
+    @DisplayName("Account: 100 generated account numbers are all unique")
+    void accountNumbersUnique() throws Exception {
         int cust = newCustomer();
         List<Long> numbers = new ArrayList<>();
         for (int i = 0; i < 100; i++) {
@@ -455,7 +492,11 @@ public class BankingSystemTest {
         eq(100, bank.getAccountsOfCustomer(cust).size());
     }
 
-    private static void accountsOfCustomer() throws Exception {
+    @Test
+    @Order(23)
+    @Tag("account")
+    @DisplayName("Account: customer with several accounts lists all of them; customer with none lists empty")
+    void accountsOfCustomer() throws Exception {
         int cust = newCustomer();
         bank.createAccount(cust, "Savings");
         bank.createAccount(cust, "Current");
@@ -465,7 +506,11 @@ public class BankingSystemTest {
         eq(0, bank.getAccountsOfCustomer(999999).size());
     }
 
-    private static void searchMissingAccount() throws Exception {
+    @Test
+    @Order(24)
+    @Tag("account")
+    @DisplayName("Account: search for a missing account throws InvalidAccountException")
+    void searchMissingAccount() throws Exception {
         expect(InvalidAccountException.class, () -> bank.searchAccount(1L));
         expect(InvalidAccountException.class, () -> bank.checkBalance(-1L));
         expect(InvalidAccountException.class, () -> bank.checkBalance(Long.MAX_VALUE));
@@ -473,7 +518,11 @@ public class BankingSystemTest {
 
     // ================================================================== deposit
 
-    private static void depositHappyPath() throws Exception {
+    @Test
+    @Order(25)
+    @Tag("deposit")
+    @DisplayName("Deposit: deposit adds to balance and records a DEPOSIT row")
+    void depositHappyPath() throws Exception {
         long acc = newAccount("Savings");
         bank.deposit(acc, money("1000"));
         bank.deposit(acc, money("250.75"));
@@ -484,7 +533,11 @@ public class BankingSystemTest {
         check(h.stream().allMatch(t -> t.getTransactionReference().startsWith("DEP-")), "DEP- reference");
     }
 
-    private static void depositNonPositive() throws Exception {
+    @Test
+    @Order(26)
+    @Tag("deposit")
+    @DisplayName("Deposit: zero, negative and null deposits are rejected")
+    void depositNonPositive() throws Exception {
         long acc = newAccount("Savings");
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0")));
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0.00")));
@@ -495,7 +548,11 @@ public class BankingSystemTest {
         eq(0, txnCount(acc));
     }
 
-    private static void depositDecimals() throws Exception {
+    @Test
+    @Order(27)
+    @Tag("deposit")
+    @DisplayName("Deposit: more than 2 decimal places rejected; 0.01 and trailing zeros (100.500) accepted")
+    void depositDecimals() throws Exception {
         long acc = newAccount("Savings");
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("10.555")));
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("0.001")));
@@ -505,13 +562,21 @@ public class BankingSystemTest {
         eq(money("1100.51"), bank.checkBalance(acc));
     }
 
-    private static void depositMissingAccount() throws Exception {
+    @Test
+    @Order(28)
+    @Tag("deposit")
+    @DisplayName("Deposit: deposit to a missing account is rejected")
+    void depositMissingAccount() throws Exception {
         expect(InvalidAccountException.class, () -> bank.deposit(1L, money("100")));
         expect(InvalidAccountException.class, () -> bank.deposit(0L, money("100")));
         eq(0, count("SELECT COUNT(*) FROM transactions WHERE account_number IN (0, 1)"));
     }
 
-    private static void depositTooLarge() throws Exception {
+    @Test
+    @Order(29)
+    @Tag("deposit")
+    @DisplayName("Deposit: deposit above the DECIMAL(12,2) maximum is rejected")
+    void depositTooLarge() throws Exception {
         long acc = newAccount("Current");
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("10000000000")));
         expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("1E+20")));
@@ -519,7 +584,11 @@ public class BankingSystemTest {
         eq(BankingOperations.MAX_BALANCE, bank.checkBalance(acc));
     }
 
-    private static void depositOverflowsBalance() throws Exception {
+    @Test
+    @Order(30)
+    @Tag("deposit")
+    @DisplayName("Deposit: deposit that would push balance past the maximum is rejected, balance unchanged")
+    void depositOverflowsBalance() throws Exception {
         long acc = fundedAccount("Current", "9999999999.00");
         IllegalArgumentException ex = expect(IllegalArgumentException.class, () -> bank.deposit(acc, money("1.00")));
         check(ex.getMessage().contains("cannot hold more"), ex.getMessage());
@@ -529,7 +598,11 @@ public class BankingSystemTest {
         eq(BankingOperations.MAX_BALANCE, bank.checkBalance(acc));
     }
 
-    private static void depositWithReference() throws Exception {
+    @Test
+    @Order(31)
+    @Tag("deposit")
+    @DisplayName("Deposit: overloaded deposit stores the given reference; too-long reference rejected")
+    void depositWithReference() throws Exception {
         long acc = newAccount("Savings");
         bank.deposit(acc, money("50"), "CHQ-000123");
         eq("CHQ-000123", bank.getTransactionHistory(acc).get(0).getTransactionReference());
@@ -539,7 +612,11 @@ public class BankingSystemTest {
         eq(money("100"), bank.checkBalance(acc));
     }
 
-    private static void failedDepositNoRow() throws Exception {
+    @Test
+    @Order(32)
+    @Tag("deposit")
+    @DisplayName("Deposit: failed deposit leaves no transaction row")
+    void failedDepositNoRow() throws Exception {
         long acc = newAccount("Savings");
         int before = count("SELECT COUNT(*) FROM transactions");
         try {
@@ -557,7 +634,11 @@ public class BankingSystemTest {
 
     // ================================================================== withdraw
 
-    private static void withdrawHappyPath() throws Exception {
+    @Test
+    @Order(33)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: withdrawal subtracts and records a WITHDRAWAL row")
+    void withdrawHappyPath() throws Exception {
         long acc = fundedAccount("Savings", "1000");
         bank.withdraw(acc, money("300.25"));
         eq(money("699.75"), bank.checkBalance(acc));
@@ -567,13 +648,21 @@ public class BankingSystemTest {
         check(t.getTransactionReference().startsWith("WDR-"), "WDR- reference");
     }
 
-    private static void withdrawExactBalance() throws Exception {
+    @Test
+    @Order(34)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: withdrawing the exact balance leaves 0.00")
+    void withdrawExactBalance() throws Exception {
         long acc = fundedAccount("Savings", "500.50");
         bank.withdraw(acc, money("500.50"));
         eq(money("0.00"), bank.checkBalance(acc));
     }
 
-    private static void withdrawInsufficient() throws Exception {
+    @Test
+    @Order(35)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: withdrawing more than the balance throws InsufficientBalanceException, nothing changes")
+    void withdrawInsufficient() throws Exception {
         long acc = fundedAccount("Savings", "100");
         InsufficientBalanceException ex = expect(InsufficientBalanceException.class,
                 () -> bank.withdraw(acc, money("100.01")));
@@ -582,13 +671,21 @@ public class BankingSystemTest {
         eq(1, txnCount(acc));
     }
 
-    private static void withdrawFromEmpty() throws Exception {
+    @Test
+    @Order(36)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: withdrawal from an empty account fails")
+    void withdrawFromEmpty() throws Exception {
         long acc = newAccount("Current");
         expect(InsufficientBalanceException.class, () -> bank.withdraw(acc, money("0.01")));
         eq(0, txnCount(acc));
     }
 
-    private static void withdrawNonPositive() throws Exception {
+    @Test
+    @Order(37)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: zero / negative withdrawal is rejected")
+    void withdrawNonPositive() throws Exception {
         long acc = fundedAccount("Savings", "100");
         expect(IllegalArgumentException.class, () -> bank.withdraw(acc, money("0")));
         expect(IllegalArgumentException.class, () -> bank.withdraw(acc, money("-50")));
@@ -596,11 +693,19 @@ public class BankingSystemTest {
         eq(money("100"), bank.checkBalance(acc));
     }
 
-    private static void withdrawMissingAccount() throws Exception {
+    @Test
+    @Order(38)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: withdrawal from a missing account is rejected")
+    void withdrawMissingAccount() throws Exception {
         expect(InvalidAccountException.class, () -> bank.withdraw(123L, money("1")));
     }
 
-    private static void withdrawalLimits() throws Exception {
+    @Test
+    @Order(39)
+    @Tag("withdrawal")
+    @DisplayName("Withdrawal: Savings limit 50,000 per withdrawal; Current allows more (polymorphism)")
+    void withdrawalLimits() throws Exception {
         long savings = fundedAccount("Savings", "100000");
         IllegalArgumentException ex = expect(IllegalArgumentException.class,
                 () -> bank.withdraw(savings, money("50000.01")));
@@ -616,7 +721,11 @@ public class BankingSystemTest {
 
     // ================================================================== transfer
 
-    private static void transferHappyPath() throws Exception {
+    @Test
+    @Order(40)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer moves money and writes debit + credit rows with the same reference")
+    void transferHappyPath() throws Exception {
         long a = fundedAccount("Savings", "1000");
         long b = newAccount("Current");
         bank.transfer(a, b, money("400"));
@@ -634,7 +743,11 @@ public class BankingSystemTest {
                 + debit.getTransactionReference() + "'"));
     }
 
-    private static void transferReverseLockOrder() throws Exception {
+    @Test
+    @Order(41)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer works when sender number is higher than receiver (lock order)")
+    void transferReverseLockOrder() throws Exception {
         long x = fundedAccount("Savings", "500");
         long y = fundedAccount("Savings", "500");
         long high = Math.max(x, y);
@@ -644,20 +757,32 @@ public class BankingSystemTest {
         eq(money("700"), bank.checkBalance(low));
     }
 
-    private static void transferSameAccount() throws Exception {
+    @Test
+    @Order(42)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer to the same account is rejected")
+    void transferSameAccount() throws Exception {
         long a = fundedAccount("Savings", "100");
         expect(IllegalArgumentException.class, () -> bank.transfer(a, a, money("10")));
         eq(money("100"), bank.checkBalance(a));
         eq(1, txnCount(a));
     }
 
-    private static void transferMissingSender() throws Exception {
+    @Test
+    @Order(43)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer from a missing sender is rejected")
+    void transferMissingSender() throws Exception {
         long b = newAccount("Savings");
         expect(InvalidAccountException.class, () -> bank.transfer(7L, b, money("10")));
         eq(0, txnCount(b));
     }
 
-    private static void transferMissingReceiver() throws Exception {
+    @Test
+    @Order(44)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer to a missing receiver is rejected and sender is untouched")
+    void transferMissingReceiver() throws Exception {
         long a = fundedAccount("Savings", "100");
         expect(InvalidAccountException.class, () -> bank.transfer(a, 7L, money("10")));
         expect(InvalidAccountException.class, () -> bank.transfer(a, 99999999999L, money("10")));
@@ -665,7 +790,11 @@ public class BankingSystemTest {
         eq(1, txnCount(a));
     }
 
-    private static void transferInsufficient() throws Exception {
+    @Test
+    @Order(45)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer above the sender's balance is rejected and nothing changes")
+    void transferInsufficient() throws Exception {
         long a = fundedAccount("Savings", "100");
         long b = fundedAccount("Savings", "50");
         expect(InsufficientBalanceException.class, () -> bank.transfer(a, b, money("100.01")));
@@ -675,7 +804,11 @@ public class BankingSystemTest {
         eq(1, txnCount(b));
     }
 
-    private static void transferFullBalance() throws Exception {
+    @Test
+    @Order(46)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer of the full balance works")
+    void transferFullBalance() throws Exception {
         long a = fundedAccount("Savings", "123.45");
         long b = newAccount("Savings");
         bank.transfer(a, b, money("123.45"));
@@ -683,7 +816,11 @@ public class BankingSystemTest {
         eq(money("123.45"), bank.checkBalance(b));
     }
 
-    private static void transferBadAmounts() throws Exception {
+    @Test
+    @Order(47)
+    @Tag("transfer")
+    @DisplayName("Transfer: zero / negative / 3-decimal transfer is rejected")
+    void transferBadAmounts() throws Exception {
         long a = fundedAccount("Savings", "100");
         long b = newAccount("Savings");
         expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("0")));
@@ -694,7 +831,11 @@ public class BankingSystemTest {
         eq(0, txnCount(b));
     }
 
-    private static void transferReceiverOverflow() throws Exception {
+    @Test
+    @Order(48)
+    @Tag("transfer")
+    @DisplayName("Transfer: transfer that would overflow the receiver is rejected atomically")
+    void transferReceiverOverflow() throws Exception {
         long a = fundedAccount("Current", "100");
         long b = fundedAccount("Current", "9999999999.00");
         expect(IllegalArgumentException.class, () -> bank.transfer(a, b, money("5")));
@@ -707,7 +848,11 @@ public class BankingSystemTest {
      * Forces the fourth step of a transfer (the receiver's credit row) to fail with a database trigger.
      * By then both balances have been updated and the debit row inserted, so this proves rollback() undoes them.
      */
-    private static void transferRollbackOnFailure() throws Exception {
+    @Test
+    @Order(49)
+    @Tag("transfer")
+    @DisplayName("Transfer: ATOMICITY: failure on the last insert rolls back both balances and the debit row")
+    void transferRollbackOnFailure() throws Exception {
         long a = fundedAccount("Savings", "1000");
         long b = fundedAccount("Savings", "200");
         try (Connection con = raw(); Statement st = con.createStatement()) {
@@ -734,7 +879,11 @@ public class BankingSystemTest {
         eq(money("500"), bank.checkBalance(b));
     }
 
-    private static void transferConservesMoney() throws Exception {
+    @Test
+    @Order(50)
+    @Tag("transfer")
+    @DisplayName("Transfer: money is conserved across many transfers between accounts")
+    void transferConservesMoney() throws Exception {
         long[] acc = {fundedAccount("Savings", "1000"), fundedAccount("Current", "1000"), fundedAccount("Savings", "1000")};
         int ok = 0;
         for (int i = 0; i < 60; i++) {
@@ -761,15 +910,27 @@ public class BankingSystemTest {
 
     // ================================================================== history
 
-    private static void historyMissingAccount() throws Exception {
+    @Test
+    @Order(51)
+    @Tag("history")
+    @DisplayName("History: history of a missing account is rejected")
+    void historyMissingAccount() throws Exception {
         expect(InvalidAccountException.class, () -> bank.getTransactionHistory(5L));
     }
 
-    private static void historyEmpty() throws Exception {
+    @Test
+    @Order(52)
+    @Tag("history")
+    @DisplayName("History: history of a new account is empty")
+    void historyEmpty() throws Exception {
         eq(0, bank.getTransactionHistory(newAccount("Savings")).size());
     }
 
-    private static void historyOrderAndFields() throws Exception {
+    @Test
+    @Order(53)
+    @Tag("history")
+    @DisplayName("History: history is newest first and has date, type, amount, reference")
+    void historyOrderAndFields() throws Exception {
         long a = newAccount("Savings");
         bank.deposit(a, money("100"), "FIRST");
         bank.deposit(a, money("200"), "SECOND");
@@ -787,7 +948,11 @@ public class BankingSystemTest {
         check(!h.get(0).getTransactionDate().isBefore(h.get(2).getTransactionDate()), "newest first");
     }
 
-    private static void historyTransferSides() throws Exception {
+    @Test
+    @Order(54)
+    @Tag("history")
+    @DisplayName("History: history shows TRANSFER (DEBIT) / TRANSFER (CREDIT) on each side")
+    void historyTransferSides() throws Exception {
         long a = fundedAccount("Savings", "500");
         long b = newAccount("Savings");
         bank.transfer(a, b, money("125"));
@@ -795,7 +960,11 @@ public class BankingSystemTest {
         eq("TRANSFER (CREDIT)", bank.getTransactionHistory(b).get(0).getDisplayType());
     }
 
-    private static void historyStreamsSummary() throws Exception {
+    @Test
+    @Order(55)
+    @Tag("history")
+    @DisplayName("History: lambda filter + stream totals give the right summary")
+    void historyStreamsSummary() throws Exception {
         long a = newAccount("Savings");
         long b = fundedAccount("Savings", "1000");
         bank.deposit(a, money("500"));
@@ -849,7 +1018,11 @@ public class BankingSystemTest {
         return ok.get();
     }
 
-    private static void concurrentWithdrawals() throws Exception {
+    @Test
+    @Order(56)
+    @Tag("concurrency")
+    @DisplayName("Concurrency: 10 parallel withdrawals of 100 from 500: exactly 5 succeed, balance 0.00")
+    void concurrentWithdrawals() throws Exception {
         long acc = fundedAccount("Savings", "500");
         int ok = runParallel(10, () -> bank.withdraw(acc, money("100")));
         eq(5, ok);
@@ -857,7 +1030,11 @@ public class BankingSystemTest {
         eq(5, count("SELECT COUNT(*) FROM transactions WHERE transaction_type = 'WITHDRAWAL' AND account_number = " + acc));
     }
 
-    private static void concurrentOppositeTransfers() throws Exception {
+    @Test
+    @Order(57)
+    @Tag("concurrency")
+    @DisplayName("Concurrency: 40 parallel opposite transfers A<->B: no deadlock, no lost money")
+    void concurrentOppositeTransfers() throws Exception {
         long a = fundedAccount("Savings", "10000");
         long b = fundedAccount("Savings", "10000");
         AtomicInteger n = new AtomicInteger();
@@ -872,7 +1049,11 @@ public class BankingSystemTest {
         eq(money("10000"), bank.checkBalance(a));
     }
 
-    private static void concurrentDeposits() throws Exception {
+    @Test
+    @Order(58)
+    @Tag("concurrency")
+    @DisplayName("Concurrency: 50 parallel deposits of 10: no lost updates")
+    void concurrentDeposits() throws Exception {
         long acc = newAccount("Current");
         int ok = runParallel(50, () -> bank.deposit(acc, money("10")));
         eq(50, ok);
@@ -881,7 +1062,11 @@ public class BankingSystemTest {
 
     // ================================================================== models
 
-    private static void accountFactory() throws Exception {
+    @Test
+    @Order(59)
+    @Tag("model")
+    @DisplayName("Model: Account.of builds the right subclass with the right limit")
+    void accountFactory() throws Exception {
         Account s = Account.of("Savings", 1L, 1, BigDecimal.ZERO, LocalDate.now());
         Account c = Account.of("current", 2L, 1, BigDecimal.ZERO, LocalDate.now());
         check(s instanceof SavingsAccount, "savings subclass");
@@ -891,7 +1076,11 @@ public class BankingSystemTest {
         check(s.toString().contains("Savings"), "toString shows type");
     }
 
-    private static void transactionHelpers() throws Exception {
+    @Test
+    @Order(60)
+    @Tag("model")
+    @DisplayName("Model: Transaction display type / debit flag / absolute amount")
+    void transactionHelpers() throws Exception {
         Transaction debit = new Transaction(1, 1L, Transaction.TRANSFER, money("-5"), "R", java.time.LocalDateTime.now());
         Transaction credit = new Transaction(2, 1L, Transaction.TRANSFER, money("5"), "R", java.time.LocalDateTime.now());
         Transaction wd = new Transaction(3, 1L, Transaction.WITHDRAWAL, money("5"), "W", java.time.LocalDateTime.now());
@@ -939,7 +1128,7 @@ public class BankingSystemTest {
     }
 
     private static String runApp(String input) throws Exception {
-        return runApp(input, System.getProperty("java.class.path"), TEST_URL, null);
+        return runApp(input, appClasspath(), TEST_URL, null);
     }
 
     private static String lines(String... l) {
@@ -964,7 +1153,11 @@ public class BankingSystemTest {
         return Long.parseLong(out.substring(start, end));
     }
 
-    private static void consoleHappyPath() throws Exception {
+    @Test
+    @Order(61)
+    @Tag("console")
+    @DisplayName("Console: full happy-path session through the menu")
+    void consoleHappyPath() throws Exception {
         String e1 = email();
         String e2 = email();
         String out = runApp(lines("1", "Console One", e1, "9876543210", "9"));
@@ -1000,7 +1193,11 @@ public class BankingSystemTest {
         contains(out, "Thank you for using the Banking Management System.");
     }
 
-    private static void consoleBadMenuInput() throws Exception {
+    @Test
+    @Order(62)
+    @Tag("console")
+    @DisplayName("Console: bad menu input (letters, blank, 0, 10, -1, huge) never crashes the app")
+    void consoleBadMenuInput() throws Exception {
         String out = runApp(lines("abc", "", "   ", "0", "10", "-1", "99999999999", "4.5", "9"));
         int invalidNumber = out.split("Invalid number", -1).length - 1;
         int invalidChoice = out.split("Invalid choice", -1).length - 1;
@@ -1013,7 +1210,11 @@ public class BankingSystemTest {
         return out.split(java.util.regex.Pattern.quote(text), -1).length - 1;
     }
 
-    private static void consoleCustomerReprompt() throws Exception {
+    @Test
+    @Order(63)
+    @Tag("console")
+    @DisplayName("Console: Create Customer re-prompts each bad field (name 123, email 123, duplicate email, phone 12)")
+    void consoleCustomerReprompt() throws Exception {
         String taken = email();
         bank.createCustomer("Existing", taken, "1234567");
         String fresh = email();
@@ -1035,7 +1236,11 @@ public class BankingSystemTest {
         eq(1, count("SELECT COUNT(*) FROM customers WHERE email = '" + taken + "'"));
     }
 
-    private static void consoleAccountReprompt() throws Exception {
+    @Test
+    @Order(64)
+    @Tag("console")
+    @DisplayName("Console: Create Account re-prompts bad/missing customer ID and bad account type; 0 cancels")
+    void consoleAccountReprompt() throws Exception {
         int cust = newCustomer();
         String out = runApp(lines("2",
                 "abc", "999999", String.valueOf(cust),                  // id: not a number, missing, then good
@@ -1051,7 +1256,11 @@ public class BankingSystemTest {
         eq("Savings", bank.getAccountsOfCustomer(cust).get(0).getAccountType());
     }
 
-    private static void consoleMoneyReprompt() throws Exception {
+    @Test
+    @Order(65)
+    @Tag("console")
+    @DisplayName("Console: money prompts re-prompt bad account numbers and amounts; business errors return to menu")
+    void consoleMoneyReprompt() throws Exception {
         long acc = fundedAccount("Savings", "100");
         long other = newAccount("Current");
         String out = runApp(lines(
@@ -1079,7 +1288,11 @@ public class BankingSystemTest {
         eq(money("25"), bank.checkBalance(other));
     }
 
-    private static void consoleHistoryFilter() throws Exception {
+    @Test
+    @Order(66)
+    @Tag("console")
+    @DisplayName("Console: unknown history filter re-prompts")
+    void consoleHistoryFilter() throws Exception {
         long acc = fundedAccount("Savings", "100");
         String out = runApp(lines("8", String.valueOf(acc), "LOANS", "withdrawal", "8", String.valueOf(acc), "deposit", "9"));
         contains(out, "Unknown filter. Choose ALL, DEPOSIT, WITHDRAWAL or TRANSFER.");
@@ -1087,25 +1300,37 @@ public class BankingSystemTest {
         contains(out, "Transactions : 1 (deposits 1, withdrawals 0, transfers 0)");
     }
 
-    private static void consoleEof() throws Exception {
+    @Test
+    @Order(67)
+    @Tag("console")
+    @DisplayName("Console: input ending mid-prompt (EOF) exits cleanly")
+    void consoleEof() throws Exception {
         String out = runApp("1" + System.lineSeparator() + "Half Typed");
         contains(out, "Input closed. Exiting.");
         out = runApp("");
         contains(out, "Input closed. Exiting.");
     }
 
-    private static void consoleDatabaseDown() throws Exception {
+    @Test
+    @Order(68)
+    @Tag("console")
+    @DisplayName("Console: database down at start: clear message, no stack trace")
+    void consoleDatabaseDown() throws Exception {
         String badUrl = "jdbc:mysql://localhost:1/" + TEST_DB + OPTIONS + "&connectTimeout=2000";
-        String out = runApp(lines("9"), System.getProperty("java.class.path"), badUrl, null);
+        String out = runApp(lines("9"), appClasspath(), badUrl, null);
         contains(out, "Cannot connect to the database:");
         contains(out, "make sure MySQL is running");
     }
 
-    private static void consoleMissingConfig() throws Exception {
+    @Test
+    @Order(69)
+    @Tag("console")
+    @DisplayName("Console: missing db.properties: clear message, no crash")
+    void consoleMissingConfig() throws Exception {
         // Classpath without the resources folder, started in an empty folder, and no -D overrides.
-        String cp = java.util.Arrays.stream(System.getProperty("java.class.path").split(File.pathSeparator))
+        String cp = java.util.Arrays.stream(appClasspath().split(File.pathSeparator))
                 .filter(e -> !e.replace('\\', '/').endsWith("resources"))
-                .map(e -> new File(e).getAbsolutePath())
+                .map(BankingSystemTest::withoutDbProperties)
                 .collect(Collectors.joining(File.pathSeparator));
         File empty = Files.createTempDirectory("bms-noconfig").toFile();
         List<String> cmd = new ArrayList<>();

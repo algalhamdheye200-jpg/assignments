@@ -71,8 +71,15 @@ MySQL in Docker, if you don't have it installed:
     ./run-tests.sh                        # macOS / Linux
     .\run-tests.ps1 -User root -Password secret -Server jdbc:mysql://localhost:3306
 
-The suite is plain Java (no JUnit), so it needs only `javac` and the MySQL driver. It creates its own
-database, `banking_test_db`, from `sql/schema.sql`, so data in `banking_db` is never touched.
+The suite is **JUnit 5** (`test/com/banking/BankingSystemTest.java`): 69 `@Test` methods using `assertEquals`,
+`assertThrows` and `assertTrue`, each with a `@DisplayName` and a `@Tag` for its area. The scripts download the
+JUnit console runner (`junit-platform-console-standalone-1.10.2.jar`) into `lib/` the first time. Other ways to run it:
+
+- **VS Code:** open the project folder; with the Java extension pack installed, the tests appear in the Testing panel (beaker icon).
+- **Maven:** `mvn test` (`pom.xml` declares `junit-jupiter` 5.10.2 and the Surefire plugin).
+
+The suite needs MySQL running (root/root on `localhost:3306` by default). It creates its own database,
+`banking_test_db`, from `sql/schema.sql`, so data in `banking_db` is never touched.
 
 | Area | Tests | What is covered |
 |---|---|---|
